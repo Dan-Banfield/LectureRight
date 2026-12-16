@@ -5,7 +5,6 @@ use std::process::Stdio;
 
 use serde_json::Value;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
@@ -39,16 +38,22 @@ pub enum GeneratorError {
     InvalidOutput(String),
 }
 
-/// Build the anti-waffle, exam-complete distillation prompt sent over stdin to `agy`.
+/// Maximum byte length of the transcript embedded in the prompt so the full
+/// `--print` argument stays safely below Linux's 128 KiB `MAX_ARG_STRLEN` limit.
+const MAX_TRANSCRIPT_BYTES: usize = 110_000;
+
+/// Maximum byte length of any prompt passed to `agy --print` (below 128 KiB `MAX_ARG_STRLEN`).
+const MAX_ARGV_PROMPT_BYTES: usize = 120_000;
+
+/// Build the anti-waffle, exam-complete distillation prompt passed to `agy --print`.
 pub fn build_distillation_prompt(req: &GenerationRequest) -> String {
-    let max_chars = 160_000usize;
-    let transcript = if req.transcript_text.len() > max_chars {
-        let mut end = max_chars;
+    let transcript = if req.transcript_text.len() > MAX_TRANSCRIPT_BYTES {
+        let mut end = MAX_TRANSCRIPT_BYTES;
         while !req.transcript_text.is_char_boundary(end) {
             end -= 1;
         }
         format!(
-            "{}\n\n[Transcript truncated at {max_chars} chars for context limit]",
+            "{}\n\n[Transcript truncated at {MAX_TRANSCRIPT_BYTES} bytes for CLI argument limit]",
             &req.transcript_text[..end]
         )
     } else {
@@ -199,29 +204,36 @@ async fn run_agy_once(
     prompt: &str,
     cancel_rx: &mut Option<oneshot::Receiver<()>>,
 ) -> Result<String, GeneratorError> {
+    let bounded_prompt = if prompt.len() > MAX_ARGV_PROMPT_BYTES {
+        let mut end = MAX_ARGV_PROMPT_BYTES;
+        while !prompt.is_char_boundary(end) {
+            end -= 1;
+        }
+        &prompt[..end]
+    } else {
+        prompt
+    };
+
     let mut cmd = Command::new(agy_binary);
-    cmd.arg("--model")
+    cmd.current_dir(std::env::temp_dir())
+        .arg("--model")
         .arg(model)
         .arg("--disable-slash-commands")
         .arg("--output-format")
         .arg("json")
         .arg("--json-schema")
         .arg(schema_path)
-        .arg("--print=Distil the lecture transcript provided on stdin into a single JSON object matching the JSON schema.")
-        .stdin(Stdio::piped())
+        .arg("--print")
+        .arg(bounded_prompt)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|e| GeneratorError::SpawnFailed {
+    let child = cmd.spawn().map_err(|e| GeneratorError::SpawnFailed {
         binary: agy_binary.to_string(),
         reason: e.to_string(),
     })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
 
     let output = if let Some(rx) = cancel_rx.take() {
         tokio::select! {
@@ -388,5 +400,10 @@ mod tests {
         assert!(!note.tldr.is_empty());
         assert!(!note.sections.is_empty());
         assert_eq!(note.model, DEFAULT_MODEL);
+        let combined = format!("{} {}", note.title, note.tldr).to_lowercase();
+        assert!(
+            combined.contains("binary search tree") || combined.contains("bst"),
+            "generated note should reflect the transcript, got: {combined}"
+        );
     }
 }
