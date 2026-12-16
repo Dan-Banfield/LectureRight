@@ -1,3 +1,62 @@
+//! LectureRight — Native Rust GPUI desktop app for distilling Panopto ReCap lectures
+//! into bite-sized, exam-complete study notes following the Sonora GPUI Design System.
+
+use std::borrow::Cow;
+
+use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use lectureright_core::storage::Storage;
+use state::{AppState, theme_from_settings};
+use views::LectureRightShell;
+
+const INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-Bold.ttf");
+const INTER_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/Inter-Italic.ttf");
+
 fn main() {
-    eprintln!("lectureright app stub");
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let storage = Storage::default_xdg().expect("failed to initialize LectureRight XDG storage");
+    let initial_settings = storage.load_settings();
+    let initial_theme = theme_from_settings(&initial_settings);
+
+    gpui_platform::application().run(move |cx| {
+        let _ = cx.text_system().add_fonts(vec![
+            Cow::Borrowed(INTER_REGULAR),
+            Cow::Borrowed(INTER_MEDIUM),
+            Cow::Borrowed(INTER_SEMIBOLD),
+            Cow::Borrowed(INTER_BOLD),
+            Cow::Borrowed(INTER_ITALIC),
+        ]);
+
+        cx.set_global(initial_theme);
+        cx.set_reduce_motion(initial_settings.reduce_motion);
+
+        let app_state = cx.new(|_| AppState::new(storage));
+        app_state.update(cx, |st, cx| st.bootstrap(cx));
+
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("LectureRight".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        };
+
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| LectureRightShell::new(app_state.clone(), window, cx))
+        })
+        .detach();
+
+        cx.activate(true);
+    });
 }
