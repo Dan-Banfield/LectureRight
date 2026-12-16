@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+.DS_Store
+session.json
+.env
+.env.*

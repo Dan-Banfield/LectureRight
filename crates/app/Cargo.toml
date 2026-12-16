@@ -1,0 +1,18 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lectureright"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+lectureright-core.workspace = true
+state.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ui.workspace = true
+views.workspace = true

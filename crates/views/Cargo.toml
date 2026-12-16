@@ -1,0 +1,12 @@
+[package]
+name = "views"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+gpui.workspace = true
+lectureright-core.workspace = true
+state.workspace = true
+syntect.workspace = true
+ui.workspace = true
