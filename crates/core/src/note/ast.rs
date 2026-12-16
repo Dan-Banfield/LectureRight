@@ -109,6 +109,7 @@ pub enum NoteBlock {
         title: Option<String>,
         #[serde(default)]
         caption: Option<String>,
+        #[serde(default)]
         kind: DiagramKind,
         #[serde(default)]
         direction: FlowDirection,
@@ -171,9 +172,10 @@ impl CalloutKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagramKind {
+    #[default]
     Flowchart,
     Architecture,
     ConceptMap,
@@ -329,6 +331,13 @@ pub fn study_note_json_schema() -> Value {
     let block_schema = json!({
         "type": "object",
         "required": ["type"],
+        "if": { "properties": { "type": { "const": "diagram" } } },
+        "then": {
+            "required": ["kind", "nodes"],
+            "properties": {
+                "kind": { "enum": ["flowchart", "architecture", "concept_map", "state_machine"] }
+            }
+        },
         "properties": {
             "type": {
                 "type": "string",

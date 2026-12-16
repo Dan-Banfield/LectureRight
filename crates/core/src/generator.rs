@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
+use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::process::Command;
@@ -71,7 +72,7 @@ STRICT QUALITY RULES:
 4. USE RICH BLOCK TYPES PROACTIVELY:
    - Use `math_block` (valid standard LaTeX: `\frac`, `\sum`, `\int`, `\sqrt`, `\mathbb`, `\mathcal`, `\begin{{bmatrix}}`, Greek symbols, super/subscripts) for every formula, recurrence, or derivation, paired with a crisp plain-English `explanation`.
    - Use `inline` `math` spans (`kind: "math"`) for mathematical variables/expressions inside prose.
-   - Use `diagram` (`flowchart`, `architecture`, `concept_map`, or `state_machine` with 3-8 clear nodes and labelled edges) whenever the lecture explains a process, pipeline, algorithm loop, architecture, or state transition.
+   - Use `diagram` (set `kind` to `flowchart`, `architecture`, `concept_map`, or `state_machine` with 3-8 clear nodes and labelled edges) whenever the lecture explains a process, pipeline, algorithm loop, architecture, or state transition.
    - Use `code_block` whenever code, pseudocode, SQL, shell commands, or syntax examples appear.
    - Use `callout` blocks thoughtfully:
      * `you_should_know`: crucial invariants, subtle traps, or core exam insights
@@ -275,13 +276,15 @@ async fn run_agy_once(
 pub fn parse_generated_payload(raw_stdout: &str) -> Result<GeneratedNotePayload, GeneratorError> {
     let trimmed = strip_code_fences(raw_stdout.trim());
 
-    // 1. Direct deserialization if `raw_stdout` is already the note JSON.
-    if let Ok(payload) = serde_json::from_str::<GeneratedNotePayload>(trimmed) {
-        return Ok(payload);
-    }
+    let json = extract_outermost_json_object(trimmed).unwrap_or(trimmed);
+    let direct_error = match serde_json::from_str::<GeneratedNotePayload>(json) {
+        Ok(payload) => return Ok(payload),
+        Err(err) => err,
+    };
 
-    // 2. Unwrap common CLI JSON envelopes (`result`, `response`, `output`, `text`, `content`, `structured_output`).
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    // Prefer the structured note's error over errors from the CLI wrapper or its text copy.
+    let mut inner_error = None;
+    if let Ok(val) = serde_json::from_str::<Value>(json) {
         for key in [
             "structured_output",
             "result",
@@ -291,39 +294,26 @@ pub fn parse_generated_payload(raw_stdout: &str) -> Result<GeneratedNotePayload,
             "content",
             "message",
         ] {
-            if let Some(inner) = val.get(key) {
-                if inner.is_object() {
-                    if let Ok(payload) =
-                        serde_json::from_value::<GeneratedNotePayload>(inner.clone())
-                    {
-                        return Ok(payload);
-                    }
-                } else if let Some(s) = inner.as_str() {
+            let result = match val.get(key) {
+                Some(inner @ Value::Object(_)) => GeneratedNotePayload::deserialize(inner),
+                Some(Value::String(s)) => {
                     let clean = strip_code_fences(s.trim());
-                    if let Ok(payload) = serde_json::from_str::<GeneratedNotePayload>(clean) {
-                        return Ok(payload);
-                    }
-                    if let Some(slice) = extract_outermost_json_object(clean) {
-                        if let Ok(payload) = serde_json::from_str::<GeneratedNotePayload>(slice) {
-                            return Ok(payload);
-                        }
-                    }
+                    serde_json::from_str(extract_outermost_json_object(clean).unwrap_or(clean))
+                }
+                _ => continue,
+            };
+            match result {
+                Ok(payload) => return Ok(payload),
+                Err(err) => {
+                    inner_error.get_or_insert_with(|| format!("{key}: {err}"));
                 }
             }
         }
     }
 
-    // 3. Fallback: find outermost `{ ... }` JSON object in mixed stdout.
-    if let Some(slice) = extract_outermost_json_object(trimmed) {
-        if let Ok(payload) = serde_json::from_str::<GeneratedNotePayload>(slice) {
-            return Ok(payload);
-        }
-    }
-
-    Err(GeneratorError::InvalidOutput(format!(
-        "Failed to decode StudyNote JSON from output ({} chars)",
-        raw_stdout.len()
-    )))
+    Err(GeneratorError::InvalidOutput(
+        inner_error.unwrap_or_else(|| direct_error.to_string()),
+    ))
 }
 
 fn strip_code_fences(s: &str) -> &str {
@@ -371,6 +361,37 @@ mod tests {
         .to_string();
         let unwrapped = parse_generated_payload(&wrapped).unwrap();
         assert_eq!(unwrapped.title, "Binary Heaps");
+    }
+
+    #[test]
+    fn missing_diagram_kind_defaults_but_invalid_kinds_report_the_inner_error() {
+        use crate::note::{DiagramKind, NoteBlock};
+
+        let mut wrapper = serde_json::json!({
+            "structured_output": {
+                "title": "Processes", "tldr": "Steps",
+                "sections": [{"id": "a", "heading": "Flow", "blocks": [
+                    {"type": "diagram", "nodes": []}
+                ]}]
+            },
+            "response": "unusable fallback"
+        });
+        let note = parse_generated_payload(&wrapper.to_string()).unwrap();
+        assert!(matches!(
+            note.sections[0].blocks[0],
+            NoteBlock::Diagram {
+                kind: DiagramKind::Flowchart,
+                ..
+            }
+        ));
+
+        wrapper["structured_output"]["sections"][0]["blocks"][0]["kind"] = "unknown".into();
+        let err = parse_generated_payload(&wrapper.to_string()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("structured_output: unknown variant"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

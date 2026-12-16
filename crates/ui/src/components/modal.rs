@@ -91,8 +91,9 @@ impl RenderOnce for Modal {
         let mut card = div()
             .id((self.id.clone(), "modal-card"))
             .w(self.width)
-            .max_w(px(760.0))
-            .max_h(px(680.0))
+            .max_w((window.viewport_size().width - px(24.0)).clamp(px(0.0), px(760.0)))
+            .max_h((window.viewport_size().height - px(24.0)).clamp(px(0.0), px(680.0)))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(16.0))
@@ -112,6 +113,7 @@ impl RenderOnce for Modal {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .items_start()
                     .justify_between()
                     .gap(px(12.0))
@@ -119,6 +121,7 @@ impl RenderOnce for Modal {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w_0()
                             .gap(px(4.0))
                             .child(
                                 div()
@@ -147,10 +150,19 @@ impl RenderOnce for Modal {
                         )
                     }),
             )
-            .child(div().flex().flex_col().gap(px(12.0)).children(self.body))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .children(self.body),
+            )
             .when(!self.actions.is_empty(), |d| {
                 d.child(
                     div()
+                        .flex_none()
+                        .flex_wrap()
                         .pt(px(4.0))
                         .flex()
                         .flex_row()
@@ -166,6 +178,8 @@ impl RenderOnce for Modal {
         self.base
             .absolute()
             .inset_0()
+            // Keep scroll events inside the overlay even when the dialog reaches its limits.
+            .occlude()
             .flex()
             .items_center()
             .justify_center()

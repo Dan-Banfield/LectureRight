@@ -49,15 +49,13 @@ pub fn render_hero(note: &StudyNote, cx: &App) -> impl IntoElement {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .when_some(note.module_code.clone(), |d, code| {
-                    d.child(Badge::text(code).tint(theme.status_info))
-                })
                 .child(
-                    div()
-                        .text_step(Text::Small, theme.font_size)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
-                        .child(note.module_name.clone()),
+                    Badge::text(
+                        note.module_code
+                            .clone()
+                            .unwrap_or_else(|| note.module_name.clone()),
+                    )
+                    .tint(theme.status_info),
                 )
                 .when(!meta.is_empty(), |d| {
                     d.child(
@@ -127,12 +125,15 @@ pub fn render_hero(note: &StudyNote, cx: &App) -> impl IntoElement {
                             )
                             .children(note.key_takeaways.iter().map(|item| {
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .items_start()
                                     .gap(px(8.0))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .mt(px(2.0))
                                             .text_color(theme.status_success)
                                             .text_size(px(12.0))
@@ -142,6 +143,8 @@ pub fn render_hero(note: &StudyNote, cx: &App) -> impl IntoElement {
                                         div()
                                             .flex_1()
                                             .text_size(Text::Label.size(theme.font_size))
+                                            .min_w_0()
+                                            .whitespace_normal()
                                             .line_height(relative(1.5))
                                             .text_color(theme.foreground)
                                             .child(item.clone()),
@@ -209,15 +212,8 @@ pub fn render_block(
             language,
             caption,
             code,
-        } => render_code_block(
-            block_key,
-            language,
-            caption.as_deref(),
-            code,
-            app_state,
-            cx,
-        )
-        .into_any_element(),
+        } => render_code_block(block_key, language, caption.as_deref(), code, app_state, cx)
+            .into_any_element(),
 
         NoteBlock::MathBlock {
             latex,
@@ -241,6 +237,7 @@ pub fn render_block(
             nodes,
             edges,
         } => render_diagram_block(
+            block_key,
             title.as_deref(),
             caption.as_deref(),
             *kind,
@@ -301,17 +298,12 @@ fn render_list_item(item: &ListItem, ordered: bool, index: usize, theme: &Theme)
         )
         .when(!item.children.is_empty(), |d| {
             d.child(
-                div()
-                    .pl(px(24.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .children(
-                        item.children
-                            .iter()
-                            .enumerate()
-                            .map(|(ci, sub)| render_list_item(sub, false, ci, theme)),
-                    ),
+                div().pl(px(24.0)).flex().flex_col().gap(px(4.0)).children(
+                    item.children
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, sub)| render_list_item(sub, false, ci, theme)),
+                ),
             )
         })
         .into_any_element()
@@ -448,24 +440,28 @@ fn render_callout(
                     )
                 })
                 .when(!bullets.is_empty(), |d| {
-                    d.child(div().flex().flex_col().gap(px(4.0)).children(
-                        bullets.iter().map(|b| {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_start()
-                                .gap(px(8.0))
-                                .child(div().text_color(accent).child("•"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(Text::Label.size(theme.font_size))
-                                        .line_height(relative(1.5))
-                                        .text_color(theme.foreground.opacity(0.92))
-                                        .child(render_inline_spans(b, theme)),
-                                )
-                        }),
-                    ))
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .children(bullets.iter().map(|b| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(div().text_color(accent).child("•"))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(Text::Label.size(theme.font_size))
+                                            .line_height(relative(1.5))
+                                            .text_color(theme.foreground.opacity(0.92))
+                                            .child(render_inline_spans(b, theme)),
+                                    )
+                            })),
+                    )
                 }),
         )
 }
@@ -545,11 +541,7 @@ fn render_table(
         )
 }
 
-fn render_timeline(
-    title: Option<&str>,
-    steps: &[TimelineStep],
-    theme: &Theme,
-) -> impl IntoElement {
+fn render_timeline(title: Option<&str>, steps: &[TimelineStep], theme: &Theme) -> impl IntoElement {
     div()
         .w_full()
         .flex()
@@ -569,69 +561,72 @@ fn render_timeline(
                     .child(t.to_string()),
             )
         })
-        .child(div().flex().flex_col().children(steps.iter().enumerate().map(
-            |(idx, step)| {
-                let is_last = idx + 1 == steps.len();
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.primary)
-                                    .text_color(theme.primary_foreground)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_step(Text::Tiny, theme.font_size)
-                                    .font_weight(FontWeight::BOLD)
-                                    .tabular()
-                                    .child(format!("{}", idx + 1)),
-                            )
-                            .when(!is_last, |col| {
-                                col.child(
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .children(steps.iter().enumerate().map(|(idx, step)| {
+                    let is_last = idx + 1 == steps.len();
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .child(
                                     div()
-                                        .w(px(1.5))
-                                        .flex_1()
-                                        .min_h(px(16.0))
-                                        .my(px(3.0))
-                                        .bg(theme.border),
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(999.0))
+                                        .bg(theme.primary)
+                                        .text_color(theme.primary_foreground)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_step(Text::Tiny, theme.font_size)
+                                        .font_weight(FontWeight::BOLD)
+                                        .tabular()
+                                        .child(format!("{}", idx + 1)),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pb(px(if is_last { 0.0 } else { 14.0 }))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_step(Text::Label, theme.font_size)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(step.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(Text::Label.size(theme.font_size))
-                                    .line_height(relative(1.5))
-                                    .text_color(theme.muted_foreground)
-                                    .child(step.detail.clone()),
-                            ),
-                    )
-            },
-        )))
+                                .when(!is_last, |col| {
+                                    col.child(
+                                        div()
+                                            .w(px(1.5))
+                                            .flex_1()
+                                            .min_h(px(16.0))
+                                            .my(px(3.0))
+                                            .bg(theme.border),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .pb(px(if is_last { 0.0 } else { 14.0 }))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_step(Text::Label, theme.font_size)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(step.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(Text::Label.size(theme.font_size))
+                                        .line_height(relative(1.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child(step.detail.clone()),
+                                ),
+                        )
+                })),
+        )
 }
 
 pub fn render_glossary(terms: &[GlossaryTerm], cx: &App) -> impl IntoElement {
@@ -749,22 +744,29 @@ pub fn render_self_check(
                     div()
                         .flex()
                         .flex_row()
+                        .w_full()
+                        .min_w_0()
                         .items_start()
                         .justify_between()
                         .gap(px(12.0))
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_step(Text::Body, theme.font_size)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(format!("Q{}. {}", idx + 1, q.question)),
                         )
-                        .child(Badge::text(if is_open { "Hide" } else { "Reveal" })),
+                        .child(Badge::text(if is_open { "Hide" } else { "Reveal" }).flex_none()),
                 )
                 .when(is_open, |d| {
                     d.child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .pt(px(8.0))
                             .border_t_1()
                             .border_color(theme.table_row_border)

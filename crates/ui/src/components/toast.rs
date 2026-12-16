@@ -80,6 +80,8 @@ impl RenderOnce for Toast {
         let p = entrance.read(cx).progress(window, cx);
         let detail_fg = lerp_hsla(theme.muted_foreground, theme.foreground, 0.2);
         let dismiss_id = (self.id.clone(), "toast-close");
+        let detail = self.detail.filter(|text| !text.trim().is_empty());
+        let has_detail = detail.is_some();
 
         let mut el = self
             .base
@@ -98,12 +100,13 @@ impl RenderOnce for Toast {
                 div()
                     .flex()
                     .flex_row()
-                    .items_start()
+                    .items_center()
+                    .when(has_detail, |row| row.items_start())
                     .gap(px(10.0))
                     .when_some(self.tint, |d, c| {
                         d.child(
                             div()
-                                .mt(px(5.0))
+                                .when(has_detail, |dot| dot.mt(px(5.0)))
                                 .w(px(8.0))
                                 .h(px(8.0))
                                 .flex_shrink_0()
@@ -125,7 +128,7 @@ impl RenderOnce for Toast {
                                     .text_color(theme.foreground)
                                     .child(self.strong),
                             )
-                            .when_some(self.detail, |col, detail| {
+                            .when_some(detail, |col, detail| {
                                 col.child(
                                     div()
                                         .text_step(Text::Small, theme.font_size)

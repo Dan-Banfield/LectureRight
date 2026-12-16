@@ -276,7 +276,9 @@ impl RenderOnce for Button {
             .justify_center()
             .gap(px(6.0))
             .h(height)
-            .when(icon_only, |d| d.w(height))
+            .min_w_0()
+            .overflow_hidden()
+            .when(icon_only, |d| d.flex_none().w(height))
             .when(!icon_only, |d| d.px(px_inset))
             .rounded(theme.radius)
             .bg(bg)
@@ -313,6 +315,21 @@ impl RenderOnce for Button {
                 d.child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(color))
             })
             .when_some(self.icon, |d, icon| {
+                if matches!(
+                    icon,
+                    Icon::BookOpen | Icon::Copy | Icon::FileText | Icon::MoveFolder | Icon::Refresh
+                ) {
+                    return d.child(line_icon(icon, fg));
+                }
+                if icon == Icon::LogOut {
+                    return d.child(logout_icon(fg));
+                }
+                if icon == Icon::Trash {
+                    return d.child(trash_icon(fg));
+                }
+                if icon == Icon::Settings {
+                    return d.child(settings_gear(fg));
+                }
                 d.child(
                     div()
                         .flex_shrink_0()
@@ -332,6 +349,7 @@ impl RenderOnce for Button {
                             theme.muted_foreground
                         })
                         .text_step(Text::Small, theme.font_size)
+                        .truncate()
                         .child(detail),
                 )
             })
@@ -341,6 +359,7 @@ impl RenderOnce for Button {
                         .ml_auto()
                         .text_color(theme.muted_foreground)
                         .text_step(Text::Small, theme.font_size)
+                        .truncate()
                         .child(trailing),
                 )
             });
@@ -348,4 +367,156 @@ impl RenderOnce for Button {
         el.style().refine(&overrides);
         el
     }
+}
+
+// Draw the gear independently of platform symbol and emoji fonts.
+fn settings_gear(color: Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let mut path = gpui::PathBuilder::stroke(px(1.1));
+            for ring in [false, true] {
+                for i in 0..32 {
+                    let angle = (i as f32 - 0.5) * std::f32::consts::TAU / 32.0;
+                    let radius = if ring {
+                        2.4
+                    } else if i % 4 < 2 {
+                        7.0
+                    } else {
+                        5.4
+                    };
+                    let pt =
+                        center + gpui::point(px(radius * angle.cos()), px(radius * angle.sin()));
+                    if i == 0 {
+                        path.move_to(pt);
+                    } else {
+                        path.line_to(pt);
+                    }
+                }
+                path.close();
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(16.0))
+    .flex_none()
+}
+
+fn trash_icon(color: Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut path = gpui::PathBuilder::stroke(px(1.4));
+            let at = |x, y| bounds.origin + gpui::point(px(x), px(y));
+            path.move_to(at(1., 4.));
+            path.line_to(at(15., 4.));
+            path.move_to(at(5.5, 4.));
+            path.line_to(at(6., 1.5));
+            path.line_to(at(10., 1.5));
+            path.line_to(at(10.5, 4.));
+            path.move_to(at(3., 4.));
+            path.line_to(at(4., 14.5));
+            path.line_to(at(12., 14.5));
+            path.line_to(at(13., 4.));
+            for x in [6.5, 9.5] {
+                path.move_to(at(x, 6.5));
+                path.line_to(at(x, 12.));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(16.0))
+    .flex_none()
+}
+
+fn logout_icon(color: Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut path = gpui::PathBuilder::stroke(px(1.5));
+            let at = |x, y| bounds.origin + gpui::point(px(x), px(y));
+            path.move_to(at(7., 1.5));
+            path.line_to(at(1.5, 1.5));
+            path.line_to(at(1.5, 14.5));
+            path.line_to(at(7., 14.5));
+            path.move_to(at(6., 8.));
+            path.line_to(at(14., 8.));
+            path.move_to(at(10., 4.));
+            path.line_to(at(14., 8.));
+            path.line_to(at(10., 12.));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(16.0))
+    .flex_none()
+}
+
+fn line_icon(icon: Icon, color: Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut path = gpui::PathBuilder::stroke(px(1.25));
+            let at = |x, y| bounds.origin + gpui::point(px(x), px(y));
+            match icon {
+                Icon::BookOpen => {
+                    for edge in [1., 15.] {
+                        path.move_to(at(8., 4.));
+                        path.curve_to(at(edge, 2.5), at((8. + edge) / 2., 1.5));
+                        path.line_to(at(edge, 13.));
+                        path.curve_to(at(8., 14.5), at((8. + edge) / 2., 12.));
+                    }
+                    path.line_to(at(8., 4.));
+                }
+                Icon::Copy => {
+                    path.move_to(at(4., 10.));
+                    path.line_to(at(2., 10.));
+                    path.line_to(at(2., 1.5));
+                    path.line_to(at(10., 1.5));
+                    path.line_to(at(10., 4.));
+                    path.move_to(at(6., 6.));
+                    path.line_to(at(14., 6.));
+                    path.line_to(at(14., 14.5));
+                    path.line_to(at(6., 14.5));
+                    path.close();
+                }
+                Icon::FileText => {
+                    for y in [3.5, 8., 12.5] {
+                        path.move_to(at(2., y));
+                        path.line_to(at(14., y));
+                    }
+                }
+                Icon::MoveFolder => {
+                    path.move_to(at(1.5, 3.));
+                    path.line_to(at(1.5, 9.));
+                    path.line_to(at(14., 9.));
+                    path.move_to(at(9.5, 4.5));
+                    path.line_to(at(14., 9.));
+                    path.line_to(at(9.5, 13.5));
+                }
+                Icon::Refresh => {
+                    path.move_to(at(14., 9.));
+                    path.curve_to(at(8., 14.), at(13., 14.));
+                    path.curve_to(at(2., 8.), at(2., 14.));
+                    path.curve_to(at(8., 2.), at(2., 2.));
+                    path.curve_to(at(14., 6.), at(12., 2.));
+                    path.move_to(at(14., 1.5));
+                    path.line_to(at(14., 6.));
+                    path.line_to(at(9.5, 6.));
+                }
+                _ => unreachable!(),
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(16.0))
+    .flex_none()
 }

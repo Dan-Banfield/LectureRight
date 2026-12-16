@@ -42,6 +42,7 @@ pub struct LayoutEdge {
     pub is_back_edge: bool,
     pub points: Vec<Point2>,
     pub arrow_head: [Point2; 3],
+    pub label_width: f32,
     pub label_pos: Option<Point2>,
 }
 
@@ -67,6 +68,15 @@ pub fn layout_diagram(
     nodes: &[DiagramNode],
     edges: &[DiagramEdge],
     direction: FlowDirection,
+) -> LayoutGraph {
+    layout_with_labels(nodes, edges, direction, |s| s.chars().count() as f32 * 7.0)
+}
+
+pub fn layout_with_labels(
+    nodes: &[DiagramNode],
+    edges: &[DiagramEdge],
+    direction: FlowDirection,
+    measure: impl Fn(&str) -> f32,
 ) -> LayoutGraph {
     if nodes.is_empty() {
         return LayoutGraph {
@@ -217,12 +227,41 @@ pub fn layout_diagram(
         nodes.len()
     ];
 
-    let (total_w, total_h) = match direction {
+    // Leave a visible connector and arrowhead on either side of each pill.
+    let mut gaps = vec![LAYER_GAP_X; layers.len()];
+    let widths: Vec<_> = valid_edges.iter().map(|&(u, v, edge)| {
+        let width = edge.label.as_deref().map_or(0.0, |s| (measure(s) + 18.0).max(34.0));
+        let gap = &mut gaps[layer[u].min(layer[v])];
+        *gap = gap.max(width + 36.0);
+        width
+    }).collect();
+
+    // On a fork, place each pill over its child. On a join, use the parent.
+    // Reserve that space in the row without stretching the node itself.
+    let mut slots: Vec<_> = dims.iter().map(|&(w, _)| w).collect();
+    let branch_anchor = |u: usize, v: usize| {
+        if back_edges.contains(&(u, v)) || layer[v] != layer[u] + 1 {
+            None
+        } else if dag_adj[u].len() > 1 && parents[v].len() == 1 {
+            Some(v)
+        } else if parents[v].len() > 1 && dag_adj[u].len() == 1 {
+            Some(u)
+        } else {
+            None
+        }
+    };
+    for (&(u, v, _), &width) in valid_edges.iter().zip(&widths) {
+        if let Some(idx) = branch_anchor(u, v) {
+            slots[idx] = slots[idx].max(width);
+        }
+    }
+
+    let (mut total_w, mut total_h) = match direction {
         FlowDirection::TopDown => {
             let layer_widths: Vec<f32> = layers
                 .iter()
                 .map(|row| {
-                    let sum: f32 = row.iter().map(|&i| dims[i].0).sum();
+                    let sum: f32 = row.iter().map(|&i| slots[i]).sum();
                     sum + SIBLING_GAP_X * row.len().saturating_sub(1) as f32
                 })
                 .collect();
@@ -241,16 +280,16 @@ pub fn layout_diagram(
                         label: nodes[idx].label.clone(),
                         sublabel: nodes[idx].sublabel.clone(),
                         shape: nodes[idx].shape,
-                        x,
+                        x: x + (slots[idx] - w) * 0.5,
                         y: y + (row_h - h) * 0.5,
                         width: w,
                         height: h,
                     };
-                    x += w + SIBLING_GAP_X;
+                    x += slots[idx] + SIBLING_GAP_X;
                 }
                 y += row_h + LAYER_GAP_Y;
             }
-            let total_w = max_row_w + PADDING * 2.0 + if back_edges.is_empty() { 0.0 } else { 54.0 };
+            let total_w = max_row_w + PADDING * 2.0;
             let total_h = (y - LAYER_GAP_Y + PADDING).max(120.0);
             (total_w, total_h)
         }
@@ -284,19 +323,19 @@ pub fn layout_diagram(
                     };
                     y += h + SIBLING_GAP_Y;
                 }
-                x += col_w + LAYER_GAP_X;
+                x += col_w + gaps[l_idx];
             }
-            let total_w = (x - LAYER_GAP_X + PADDING).max(240.0);
-            let total_h = max_col_h + PADDING * 2.0 + if back_edges.is_empty() { 0.0 } else { 44.0 };
+            let total_w = (x - gaps[max_layer] + PADDING).max(240.0);
+            let total_h = max_col_h + PADDING * 2.0;
             (total_w, total_h)
         }
     };
 
     // Route edges with clean orthogonal-stepped waypoints & right-gutter loopbacks for back-edges.
-    let mut back_lane = 0usize;
+    let mut left = 0.0_f32;
     let mut laid_edges = Vec::with_capacity(valid_edges.len());
 
-    for &(u, v, edge) in &valid_edges {
+    for (&(u, v, edge), label_width) in valid_edges.iter().zip(widths) {
         let src = &placed[u];
         let dst = &placed[v];
         let is_back = back_edges.contains(&(u, v));
@@ -324,8 +363,8 @@ pub fn layout_diagram(
                 }
             }
             (FlowDirection::TopDown, true) => {
-                back_lane += 1;
-                let gutter_x = total_w - PADDING * 0.5 - (back_lane.saturating_sub(1) as f32) * 16.0;
+                let gutter_x = total_w + label_width * 0.5;
+                total_w += label_width + PADDING;
                 let p0 = Point2 {
                     x: src.x + src.width,
                     y: src.y + src.height * 0.5,
@@ -363,8 +402,8 @@ pub fn layout_diagram(
                 }
             }
             (FlowDirection::LeftRight, true) => {
-                back_lane += 1;
-                let gutter_y = total_h - PADDING * 0.5 - (back_lane.saturating_sub(1) as f32) * 14.0;
+                let gutter_y = total_h + 10.0;
+                total_h = gutter_y + PADDING;
                 let p0 = Point2 {
                     x: src.x + src.width * 0.5,
                     y: src.y + src.height,
@@ -383,7 +422,24 @@ pub fn layout_diagram(
         };
 
         let arrow_head = compute_arrow_head(&points);
-        let label_pos = edge.label.as_ref().map(|_| midpoint_of_polyline(&points));
+        let label_pos = edge.label.as_ref().map(|_| {
+            // A loop's midpoint by length can fall on a leg beside a node.
+            let mut pos = if is_back {
+                midpoint_of_polyline(&points[1..3])
+            } else {
+                midpoint_of_polyline(&points)
+            };
+            if let Some(idx) = branch_anchor(u, v) {
+                let center = placed[idx].center();
+                match direction {
+                    FlowDirection::TopDown => pos.x = center.x,
+                    FlowDirection::LeftRight => pos.y = center.y,
+                }
+            }
+            left = left.min(pos.x - label_width * 0.5 - PADDING);
+            total_w = total_w.max(pos.x + label_width * 0.5 + PADDING);
+            pos
+        });
 
         laid_edges.push(LayoutEdge {
             from: edge.from.clone(),
@@ -393,12 +449,23 @@ pub fn layout_diagram(
             is_back_edge: is_back,
             points,
             arrow_head,
+            label_width,
             label_pos,
         });
     }
 
+    if left < 0.0 {
+        for node in &mut placed {
+            node.x -= left;
+        }
+        for edge in &mut laid_edges {
+            for point in edge.points.iter_mut().chain(&mut edge.arrow_head).chain(&mut edge.label_pos) {
+                point.x -= left;
+            }
+        }
+    }
     LayoutGraph {
-        width: total_w,
+        width: total_w - left,
         height: total_h,
         nodes: placed,
         edges: laid_edges,
@@ -523,6 +590,91 @@ mod tests {
         assert_eq!(graph.edges.len(), 6);
         assert!(graph.width > 200.0 && graph.height > 200.0);
         assert!(graph.edges.iter().any(|e| e.is_back_edge));
+    }
+
+    #[test]
+    fn fork_and_join_labels_stay_on_separate_branches() {
+        let nodes = ["Web App Operations", "Framework Mechanisms", "Developer Decisions"]
+            .map(|name| DiagramNode {
+                id: name.into(),
+                label: name.into(),
+                sublabel: None,
+                shape: if name == "Developer Decisions" {
+                    NodeShape::Decision
+                } else {
+                    NodeShape::Process
+                },
+            });
+        for join in [false, true] {
+            let edges = [(1, "Automated plumbing"), (2, "Requires active thinking")]
+                .map(|(i, label)| {
+                    let (from, to) = if join { (i, 0) } else { (0, i) };
+                    DiagramEdge {
+                        from: nodes[from].id.clone(),
+                        to: nodes[to].id.clone(),
+                        label: Some(label.into()),
+                        style: EdgeStyle::Solid,
+                    }
+                });
+            for direction in [FlowDirection::TopDown, FlowDirection::LeftRight] {
+                let graph = layout_with_labels(&nodes, &edges, direction, |s| s.len() as f32 * 10.0);
+                let a = &graph.edges[0];
+                let b = &graph.edges[1];
+                let p = a.label_pos.unwrap();
+                let q = b.label_pos.unwrap();
+                assert!(
+                    (p.x - q.x).abs() >= (a.label_width + b.label_width) / 2.0 + 8.0
+                        || (p.y - q.y).abs() >= 28.0
+                );
+                for edge in &graph.edges {
+                    let pos = edge.label_pos.unwrap();
+                    assert!(pos.x >= edge.label_width / 2.0);
+                    assert!(pos.x + edge.label_width / 2.0 <= graph.width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn architecture_labels_fit_outside_nodes_in_both_directions() {
+        let nodes = ["Client / Browser", "Web Framework", "Application Logic", "Database"]
+            .map(|name| DiagramNode {
+                id: name.into(),
+                label: name.into(),
+                sublabel: Some("Layer".into()),
+                shape: NodeShape::Process,
+            });
+        let edges = [
+            (0, 1, "HTTP Request"),
+            (1, 2, "Dispatches handler"),
+            (2, 3, "Queries / calls"),
+            (1, 0, "HTTP Response"),
+            (2, 1, "Output"),
+            (3, 2, "Data"),
+        ].map(|(from, to, label)| DiagramEdge {
+            from: nodes[from].id.clone(),
+            to: nodes[to].id.clone(),
+            label: Some(label.into()),
+            style: EdgeStyle::Solid,
+        });
+        for direction in [FlowDirection::LeftRight, FlowDirection::TopDown] {
+            let graph = layout_diagram(&nodes, &edges, direction);
+            assert_eq!(graph.edges.len(), edges.len());
+            for edge in &graph.edges {
+                let pos = edge.label_pos.unwrap();
+                let left = pos.x - edge.label_width / 2.0;
+                let right = left + edge.label_width;
+                assert!(left >= 0.0 && right <= graph.width);
+                assert!(pos.y >= 10.0 && pos.y + 10.0 <= graph.height);
+                for node in &graph.nodes {
+                    assert!(
+                        right < node.x || left > node.x + node.width
+                            || pos.y + 10.0 < node.y || pos.y - 10.0 > node.y + node.height,
+                        "{direction:?}: {:?} overlaps {}", edge.label, node.label
+                    );
+                }
+            }
+        }
     }
 
     #[test]

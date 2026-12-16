@@ -3,16 +3,18 @@
 //! overlaid with crisp Sonora-styled node cards and edge label pills.
 
 use gpui::{
-    App, FontWeight, IntoElement, ParentElement, PathBuilder, Styled, canvas, div, point,
+    App, FontWeight, InteractiveElement, IntoElement, ParentElement, PathBuilder,
+    StatefulInteractiveElement, Styled, canvas, div, point,
     prelude::FluentBuilder as _, px,
 };
 use lectureright_core::note::{
     DiagramEdge, DiagramKind, DiagramNode, EdgeStyle, FlowDirection, NodeShape, Point2,
-    layout_diagram,
+    diagram::layout_with_labels,
 };
 use ui::{ActiveTheme as _, Badge, Icon, SonoraTextExt as _, Text};
 
 pub fn render_diagram_block(
+    block_key: &str,
     title: Option<&str>,
     caption: Option<&str>,
     kind: DiagramKind,
@@ -22,7 +24,29 @@ pub fn render_diagram_block(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let graph = layout_diagram(nodes, edges, direction);
+    let mut font = gpui::font(theme.font_family);
+    font.weight = FontWeight::MEDIUM;
+    let text = gpui::WindowTextSystem::new(cx.text_system().clone());
+    let size = Text::Tiny.size(theme.font_size);
+    let measure = |label: &str| {
+        let run = gpui::TextRun {
+            len: label.len(),
+            font: font.clone(),
+            color: theme.muted_foreground,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(text.layout_line(label.to_owned(), size, &[run], None).width).ceil()
+    };
+    let mut graph = layout_with_labels(nodes, edges, direction, measure);
+    // Article width less article padding and the diagram card's padding and border.
+    if direction == FlowDirection::LeftRight && graph.width > 780.0 - 56.0 - 34.0 {
+        let vertical = layout_with_labels(nodes, edges, FlowDirection::TopDown, measure);
+        if vertical.width < graph.width {
+            graph = vertical;
+        }
+    }
 
     let kind_badge = match kind {
         DiagramKind::Flowchart => "FLOWCHART",
@@ -132,6 +156,8 @@ pub fn render_diagram_block(
 
     let diagram_surface = div()
         .relative()
+        .flex_none()
+        .mx_auto()
         .w(px(graph.width))
         .h(px(graph.height))
         .child(vector_layer)
@@ -181,12 +207,14 @@ pub fn render_diagram_block(
         .children(graph.edges.iter().filter_map(|edge| {
             let label = edge.label.as_ref()?;
             let pos = edge.label_pos?;
-            let est_w = (label.chars().count() as f32 * 6.5 + 14.0).max(34.0);
+
             Some(
                 div()
                     .absolute()
-                    .left(px(pos.x - est_w * 0.5))
+                    .left(px(pos.x - edge.label_width * 0.5))
                     .top(px(pos.y - 10.0))
+                    .w(px(edge.label_width))
+                    .whitespace_nowrap()
                     .h(px(20.0))
                     .px(px(6.0))
                     .flex()
@@ -235,10 +263,11 @@ pub fn render_diagram_block(
         .child(
             div()
                 .w_full()
-                .overflow_hidden()
+                .id(gpui::SharedString::from(format!("diagram-{block_key}")))
+                .min_w_0()
+                .overflow_x_scroll()
                 .flex()
                 .items_center()
-                .justify_center()
                 .py(px(4.0))
                 .child(diagram_surface),
         )

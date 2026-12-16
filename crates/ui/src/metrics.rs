@@ -34,7 +34,7 @@ impl Text {
     }
 
     pub fn size(self, base_font_size: f32) -> Pixels {
-        px((base_font_size * self.ratio()).round())
+        px((base_font_size * self.ratio()).round().max(11.0))
     }
 }
 
@@ -197,6 +197,7 @@ mod tests {
 
     #[test]
     fn text_scale_matches_spec_at_14px() {
+        assert_eq!(Text::Tiny.size(12.0), px(11.0));
         assert_eq!(Text::Tiny.size(14.0), px(11.0));
         assert_eq!(Text::Small.size(14.0), px(12.0));
         assert_eq!(Text::Label.size(14.0), px(13.0));

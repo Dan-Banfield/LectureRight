@@ -10,7 +10,7 @@ use gpui::{
 use lectureright_core::note::to_markdown;
 use state::{ActiveModal, AppState, ToastKind};
 use ui::{
-    ActiveTheme as _, Badge, Button, ClippedText, Glass as _, Icon, Room, Scrollbar, Scroller,
+    ActiveTheme as _, Button, ClippedText, Glass as _, Icon, Room, Scrollbar, Scroller,
     SonoraTextExt as _, Text,
 };
 
@@ -51,7 +51,9 @@ pub fn render_note_reader(
     let header_bar = div()
         .w_full()
         .h(px(46.0))
-        .px(px(20.0))
+        .flex_none()
+        .pl(px(20.0))
+        .pr(px(12.0))
         .flex()
         .flex_row()
         .items_center()
@@ -67,10 +69,6 @@ pub fn render_note_reader(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .when_some(note.module_code.clone(), |d, code| {
-                    d.child(Badge::text(code))
-                })
                 .child(
                     ClippedText::new("reader-bar-title", note.title.clone())
                         .text_step(Text::Label, theme.font_size)
@@ -167,35 +165,30 @@ pub fn render_note_reader(
         .child(render_hero(&note, cx));
 
     for (sec_idx, section) in note.sections.iter().enumerate() {
-        let mut sec_el = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .pb(px(6.0))
-                    .border_b_1()
-                    .border_color(theme.table_row_border)
-                    .child(
+        let mut sec_el = div().w_full().flex().flex_col().gap(px(14.0)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .pb(px(6.0))
+                .border_b_1()
+                .border_color(theme.table_row_border)
+                .child(
+                    div()
+                        .text_size(Text::Title.size(theme.font_size))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.foreground)
+                        .child(section.heading.clone()),
+                )
+                .when_some(section.summary.clone(), |d, summary| {
+                    d.child(
                         div()
-                            .text_size(Text::Title.size(theme.font_size))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.foreground)
-                            .child(section.heading.clone()),
+                            .text_step(Text::Small, theme.font_size)
+                            .text_color(theme.muted_foreground)
+                            .child(summary),
                     )
-                    .when_some(section.summary.clone(), |d, summary| {
-                        d.child(
-                            div()
-                                .text_step(Text::Small, theme.font_size)
-                                .text_color(theme.muted_foreground)
-                                .child(summary),
-                        )
-                    }),
-            );
+                }),
+        );
 
         for (blk_idx, block) in section.blocks.iter().enumerate() {
             let key = format!("{}-{sec_idx}-{blk_idx}", note.id);
@@ -210,7 +203,12 @@ pub fn render_note_reader(
     }
 
     if !note.self_check.is_empty() {
-        article = article.child(render_self_check(&note.self_check, &revealed, app_state, cx));
+        article = article.child(render_self_check(
+            &note.self_check,
+            &revealed,
+            app_state,
+            cx,
+        ));
     }
 
     // Bottom breathing room
@@ -237,12 +235,10 @@ pub fn render_note_reader(
                     .on_click(move |_, _, _| {
                         scroll.scroll_to_y(est_y);
                     })
-                    .child(
-                        ClippedText::new(
-                            SharedString::from(format!("toc-txt-{i}")),
-                            sec.heading.clone(),
-                        ),
-                    ),
+                    .child(ClippedText::new(
+                        SharedString::from(format!("toc-txt-{i}")),
+                        sec.heading.clone(),
+                    )),
             );
         }
         if !note.glossary.is_empty() {
@@ -321,15 +317,11 @@ pub fn render_note_reader(
                 .flex()
                 .flex_row()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(
-                            Scroller::new("note-reader-scroller", reader_scroll)
-                                .always_bounce(true)
-                                .child(article),
-                        ),
+                    div().flex_1().min_w_0().h_full().child(
+                        Scroller::new("note-reader-scroller", reader_scroll)
+                            .always_bounce(true)
+                            .child(article),
+                    ),
                 )
                 .when_some(outline_rail, |row, rail| row.child(rail)),
         )

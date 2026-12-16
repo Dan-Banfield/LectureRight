@@ -249,18 +249,12 @@ impl Input {
         self
     }
 
-    pub fn on_submit(
-        mut self,
-        handler: impl Fn(&str, &mut Window, &mut App) + 'static,
-    ) -> Self {
+    pub fn on_submit(mut self, handler: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
         self.on_submit = Some(Rc::new(handler));
         self
     }
 
-    pub fn on_change(
-        mut self,
-        handler: impl Fn(&str, &mut Window, &mut App) + 'static,
-    ) -> Self {
+    pub fn on_change(mut self, handler: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Some(Rc::new(handler));
         self
     }
@@ -304,6 +298,7 @@ impl RenderOnce for Input {
                 .when(focused, |d| {
                     d.child(
                         div()
+                            .flex_none()
                             .w(px(1.5))
                             .h(px(theme.font_size * 1.15))
                             .mr(px(1.0))
@@ -321,17 +316,32 @@ impl RenderOnce for Input {
             div()
                 .flex()
                 .flex_row()
-                .flex_wrap()
+                .when(multiline, |d| d.flex_wrap())
                 .items_center()
                 .text_color(theme.foreground)
-                .when(!before.is_empty(), |d| d.child(before.to_string()))
+                .when(!before.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .when(!multiline, |d| {
+                                d.min_w_0().overflow_hidden().flex().justify_end()
+                            })
+                            .child(before.to_string()),
+                    )
+                })
                 .child(
                     div()
+                        .flex_none()
                         .w(px(1.5))
                         .h(px(theme.font_size * 1.15))
                         .bg(theme.foreground),
                 )
-                .when(!after.is_empty(), |d| d.child(after.to_string()))
+                .when(!after.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .when(!multiline, |d| d.min_w_0().overflow_hidden())
+                            .child(after.to_string()),
+                    )
+                })
         } else {
             div().text_color(theme.foreground).child(display)
         };

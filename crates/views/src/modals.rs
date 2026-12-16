@@ -566,6 +566,7 @@ fn render_settings_modal(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap(px(12.0))
                 .child(
                     div()
@@ -600,6 +601,7 @@ fn render_settings_modal(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .child(
                     div()
                         .text_step(Text::Label, theme.font_size)
@@ -625,7 +627,7 @@ fn render_settings_modal(
                         )
                         .child(
                             div()
-                                .w(px(42.0))
+                                .min_w(px(42.0))
                                 .text_center()
                                 .text_step(Text::Label, theme.font_size)
                                 .tabular()
@@ -650,6 +652,7 @@ fn render_settings_modal(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .child(
                     div()
                         .text_step(Text::Label, theme.font_size)
@@ -672,6 +675,7 @@ fn render_settings_modal(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .child(
                     div()
                         .text_step(Text::Label, theme.font_size)
@@ -699,6 +703,7 @@ fn render_settings_modal(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -713,6 +718,7 @@ fn render_settings_modal(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))

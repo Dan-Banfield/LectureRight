@@ -205,31 +205,15 @@ pub fn render_recap_browser(
             div()
                 .flex()
                 .flex_row()
-                .items_end()
+                .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_step(Text::Title, theme.font_size)
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.foreground)
-                                .child("Panopto ReCap Lectures"),
-                        )
-                        .child(
-                            div()
-                                .text_step(Text::Small, theme.font_size)
-                                .text_color(theme.muted_foreground)
-                                .tabular()
-                                .child(format!(
-                                    "{host} · {} lectures · Model: {model}",
-                                    lectures.len()
-                                )),
-                        ),
+                        .text_step(Text::Title, theme.font_size)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.foreground)
+                        .child("Panopto ReCap Lectures"),
                 )
                 .child(
                     div()
@@ -489,7 +473,6 @@ pub fn render_recap_browser(
 
             list_col = list_col.child(
                 Card::new(SharedString::from(format!("lec-{}", lec.id)), lec.title)
-                    .eyebrow(lec.module_name)
                     .meta(meta_parts.join(" · "))
                     .trailing(trailing),
             );

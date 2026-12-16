@@ -4,34 +4,16 @@ use gpui::{
     App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
-use state::{ActiveModal, AppState, AuthStatus, Route};
-use ui::{ActiveTheme as _, Button, ClippedText, Icon, Kbd, SonoraTextExt as _, Text};
+use state::{ActiveModal, AppState};
+use ui::{ActiveTheme as _, Button, Icon, Kbd, SonoraTextExt as _, Text};
 
 pub fn render_title_bar(app_state: &Entity<AppState>, cx: &App) -> impl IntoElement {
     let theme = cx.theme().clone();
     let st = app_state.read(cx);
 
-    let breadcrumb = match &st.active_route {
-        Route::RecapBrowser => "Panopto ReCap Lectures".to_string(),
-        Route::NoteReader(_) => st
-            .active_note
-            .as_ref()
-            .map(|n| format!("{} / {}", n.module_name, n.title))
-            .unwrap_or_else(|| "Study Notes".to_string()),
-    };
-
-    let (status_label, status_color) = match &st.auth {
-        AuthStatus::SignedIn { host } => (host.clone(), theme.status_success),
-        AuthStatus::SigningIn => ("Signing in…".to_string(), theme.status_warning),
-        AuthStatus::SignedOut => ("Sign in to ReCap".to_string(), theme.muted_foreground),
-    };
-    let is_signed_in = matches!(st.auth, AuthStatus::SignedIn { .. });
-    let is_dark = theme.mode.is_dark();
 
     let st_sidebar = app_state.clone();
     let st_quick = app_state.clone();
-    let st_auth = app_state.clone();
-    let st_theme = app_state.clone();
     let st_settings = app_state.clone();
 
     div()
@@ -53,6 +35,7 @@ pub fn render_title_bar(app_state: &Entity<AppState>, cx: &App) -> impl IntoElem
                 .items_center()
                 .gap(px(8.0))
                 .min_w_0()
+                .overflow_hidden()
                 .flex_1()
                 .child(
                     Button::new("tb-sidebar")
@@ -70,23 +53,17 @@ pub fn render_title_bar(app_state: &Entity<AppState>, cx: &App) -> impl IntoElem
                         .text_step(Text::Label, theme.font_size)
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.foreground)
+                        .truncate()
                         .child("LectureRight"),
-                )
-                .child(
-                    div()
-                        .text_color(theme.muted_foreground.opacity(0.5))
-                        .child("/"),
-                )
-                .child(
-                    ClippedText::new("tb-breadcrumb", breadcrumb)
-                        .text_step(Text::Small, theme.font_size)
-                        .text_color(theme.muted_foreground),
                 ),
         )
         .child(
             div()
                 .id("tb-quick-search")
-                .w(px(260.0))
+                .min_w_0()
+                .overflow_hidden()
+                .w(gpui::relative(0.46))
+                .max_w(px(640.0))
                 .h(theme.metrics.control_small)
                 .px(px(10.0))
                 .rounded(theme.radius)
@@ -108,47 +85,23 @@ pub fn render_title_bar(app_state: &Entity<AppState>, cx: &App) -> impl IntoElem
                         .flex()
                         .flex_row()
                         .items_center()
+                        .min_w_0()
                         .gap(px(6.0))
                         .text_step(Text::Small, theme.font_size)
                         .text_color(theme.muted_foreground)
                         .child(Icon::Search.glyph())
-                        .child("Search notes & commands…"),
+                        .child(div().min_w_0().truncate().child("Search notes & commands…")),
                 )
                 .child(Kbd::new("secondary-k")),
         )
         .child(
             div()
-                .flex_shrink_0()
+                .flex_1()
+                .justify_end()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .child(
-                    Button::new("tb-recap-status")
-                        .secondary()
-                        .small()
-                        .status(status_color)
-                        .label(status_label)
-                        .on_click(move |_, _, cx| {
-                            st_auth.update(cx, |s, cx| {
-                                if is_signed_in {
-                                    s.open_recap_browser(cx);
-                                } else {
-                                    s.sign_in_with_webview(cx);
-                                }
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("tb-theme")
-                        .ghost()
-                        .small()
-                        .icon(if is_dark { Icon::Sun } else { Icon::Moon })
-                        .aria_label_text("Toggle theme")
-                        .on_click(move |_, _, cx| {
-                            st_theme.update(cx, |s, cx| s.toggle_theme(cx));
-                        }),
-                )
+                .min_w_0()
                 .child(
                     Button::new("tb-settings")
                         .ghost()
