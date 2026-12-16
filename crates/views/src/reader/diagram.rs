@@ -1,0 +1,291 @@
+//! Pure-GPUI flowchart / architecture / state-machine canvas renderer.
+//! Paints routed edges, dashed paths, arrowheads, and diamond outlines via GPUI `PathBuilder`
+//! overlaid with crisp Sonora-styled node cards and edge label pills.
+
+use gpui::{
+    App, FontWeight, IntoElement, ParentElement, PathBuilder, Styled, canvas, div, point,
+    prelude::FluentBuilder as _, px,
+};
+use lectureright_core::note::{
+    DiagramEdge, DiagramKind, DiagramNode, EdgeStyle, FlowDirection, NodeShape, Point2,
+    layout_diagram,
+};
+use ui::{ActiveTheme as _, Badge, Icon, SonoraTextExt as _, Text};
+
+pub fn render_diagram_block(
+    title: Option<&str>,
+    caption: Option<&str>,
+    kind: DiagramKind,
+    direction: FlowDirection,
+    nodes: &[DiagramNode],
+    edges: &[DiagramEdge],
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let graph = layout_diagram(nodes, edges, direction);
+
+    let kind_badge = match kind {
+        DiagramKind::Flowchart => "FLOWCHART",
+        DiagramKind::Architecture => "ARCHITECTURE",
+        DiagramKind::ConceptMap => "CONCEPT MAP",
+        DiagramKind::StateMachine => "STATE MACHINE",
+    };
+
+    let edges_for_paint = graph.edges.clone();
+    let nodes_for_paint = graph.nodes.clone();
+    let edge_color = theme.muted_foreground.opacity(0.85);
+    let back_edge_color = theme.status_info.opacity(0.85);
+    let decision_stroke = theme.foreground.opacity(0.55);
+    let decision_fill = theme.background;
+
+    let vector_layer = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+
+            // Paint edges and arrowheads.
+            for edge in &edges_for_paint {
+                let color = if edge.is_back_edge {
+                    back_edge_color
+                } else {
+                    edge_color
+                };
+
+                if edge.points.len() >= 2 {
+                    match edge.style {
+                        EdgeStyle::Solid => {
+                            let mut pb = PathBuilder::stroke(px(1.75));
+                            pb.move_to(point(px(ox + edge.points[0].x), px(oy + edge.points[0].y)));
+                            for pt in &edge.points[1..] {
+                                pb.line_to(point(px(ox + pt.x), px(oy + pt.y)));
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                        EdgeStyle::Dashed => {
+                            for seg in edge.points.windows(2) {
+                                paint_dashed_segment(
+                                    ox,
+                                    oy,
+                                    seg[0],
+                                    seg[1],
+                                    6.0,
+                                    4.5,
+                                    color,
+                                    window,
+                                );
+                            }
+                        }
+                    }
+
+                    // Filled arrowhead triangle
+                    let [a, b, c] = edge.arrow_head;
+                    let mut head = PathBuilder::fill();
+                    head.move_to(point(px(ox + a.x), px(oy + a.y)));
+                    head.line_to(point(px(ox + b.x), px(oy + b.y)));
+                    head.line_to(point(px(ox + c.x), px(oy + c.y)));
+                    head.close();
+                    if let Ok(path) = head.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+
+            // Paint diamond silhouettes for `Decision` nodes behind their text.
+            for node in &nodes_for_paint {
+                if node.shape == NodeShape::Decision {
+                    let cx_p = ox + node.x + node.width * 0.5;
+                    let cy_p = oy + node.y + node.height * 0.5;
+                    let top = point(px(cx_p), px(oy + node.y));
+                    let right = point(px(ox + node.x + node.width), px(cy_p));
+                    let bottom = point(px(cx_p), px(oy + node.y + node.height));
+                    let left = point(px(ox + node.x), px(cy_p));
+
+                    let mut fill_pb = PathBuilder::fill();
+                    fill_pb.move_to(top);
+                    fill_pb.line_to(right);
+                    fill_pb.line_to(bottom);
+                    fill_pb.line_to(left);
+                    fill_pb.close();
+                    if let Ok(path) = fill_pb.build() {
+                        window.paint_path(path, decision_fill);
+                    }
+
+                    let mut stroke_pb = PathBuilder::stroke(px(1.5));
+                    stroke_pb.move_to(top);
+                    stroke_pb.line_to(right);
+                    stroke_pb.line_to(bottom);
+                    stroke_pb.line_to(left);
+                    stroke_pb.close();
+                    if let Ok(path) = stroke_pb.build() {
+                        window.paint_path(path, decision_stroke);
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full();
+
+    let diagram_surface = div()
+        .relative()
+        .w(px(graph.width))
+        .h(px(graph.height))
+        .child(vector_layer)
+        .children(graph.nodes.iter().map(|node| {
+            let (bg, border, radius, border_w) = match node.shape {
+                NodeShape::StartEnd => (theme.background, theme.foreground.opacity(0.6), px(999.0), true),
+                NodeShape::Process => (theme.background, theme.border, theme.radius, true),
+                NodeShape::Decision => (gpui::Hsla::transparent_black(), gpui::Hsla::transparent_black(), px(0.0), false),
+                NodeShape::Data => (theme.table_active, theme.table_active_border.opacity(0.7), px(4.0), true),
+                NodeShape::Highlight => (theme.primary.opacity(0.10), theme.foreground.opacity(0.75), theme.radius, true),
+            };
+
+            div()
+                .absolute()
+                .left(px(node.x))
+                .top(px(node.y))
+                .w(px(node.width))
+                .h(px(node.height))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(radius)
+                .bg(bg)
+                .when(border_w, |d| d.border_1().border_color(border))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_center()
+                        .text_step(Text::Small, theme.font_size)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(node.label.clone()),
+                )
+                .when_some(node.sublabel.clone(), |d, sub| {
+                    d.child(
+                        div()
+                            .text_center()
+                            .text_step(Text::Tiny, theme.font_size)
+                            .text_color(theme.muted_foreground)
+                            .child(sub),
+                    )
+                })
+        }))
+        .children(graph.edges.iter().filter_map(|edge| {
+            let label = edge.label.as_ref()?;
+            let pos = edge.label_pos?;
+            let est_w = (label.chars().count() as f32 * 6.5 + 14.0).max(34.0);
+            Some(
+                div()
+                    .absolute()
+                    .left(px(pos.x - est_w * 0.5))
+                    .top(px(pos.y - 10.0))
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(999.0))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_step(Text::Tiny, theme.font_size)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .child(label.clone()),
+            )
+        }));
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(16.0))
+        .rounded(theme.radius)
+        .bg(theme.secondary)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(Badge::text(kind_badge))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_step(Text::Label, theme.font_size)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(Icon::GitBranch.glyph())
+                        .child(title.unwrap_or("Diagram").to_string()),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .py(px(4.0))
+                .child(diagram_surface),
+        )
+        .when_some(caption, |d, cap| {
+            d.child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme.table_row_border)
+                    .text_step(Text::Small, theme.font_size)
+                    .text_color(theme.muted_foreground)
+                    .child(cap.to_string()),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dashed_segment(
+    ox: f32,
+    oy: f32,
+    a: Point2,
+    b: Point2,
+    dash: f32,
+    gap: f32,
+    color: gpui::Hsla,
+    window: &mut gpui::Window,
+) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let total = dx.hypot(dy);
+    if total < 1.0 {
+        return;
+    }
+    let ux = dx / total;
+    let uy = dy / total;
+    let mut dist = 0.0;
+    while dist < total {
+        let seg_end = (dist + dash).min(total);
+        let mut pb = PathBuilder::stroke(px(1.5));
+        pb.move_to(point(px(ox + a.x + ux * dist), px(oy + a.y + uy * dist)));
+        pb.line_to(point(
+            px(ox + a.x + ux * seg_end),
+            px(oy + a.y + uy * seg_end),
+        ));
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+        dist += dash + gap;
+    }
+}

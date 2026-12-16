@@ -1,1 +1,3 @@
-//! Sonora-styled GPUI application shell, ReCap browser, and rich StudyNote reader.
+//! Sonora-styled GPUI views for LectureRight (`crates/views`).
+
+pub mod reader;

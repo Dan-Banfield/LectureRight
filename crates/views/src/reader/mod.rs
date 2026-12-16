@@ -1,0 +1,336 @@
+pub mod blocks;
+pub mod code;
+pub mod diagram;
+pub mod math;
+
+use gpui::{
+    App, ClipboardItem, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+};
+use lectureright_core::note::to_markdown;
+use state::{ActiveModal, AppState, ToastKind};
+use ui::{
+    ActiveTheme as _, Badge, Button, ClippedText, Glass as _, Icon, Room, Scrollbar, Scroller,
+    SonoraTextExt as _, Text,
+};
+
+use self::blocks::{render_block, render_glossary, render_hero, render_self_check};
+
+/// Custom Pure-GPUI Study Note Reader workspace with sticky `.bar_surface(cx)` actions,
+/// elastic `Scroller`, and responsive sticky Table of Contents (`Room::Wide+`).
+pub fn render_note_reader(
+    app_state: &Entity<AppState>,
+    reader_scroll: &Scrollbar,
+    room: Room,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let st = app_state.read(cx);
+    let Some(note) = st.active_note.clone() else {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme.muted_foreground)
+            .child("Select a study note from the sidebar or generate one from Panopto ReCap.");
+    };
+    let revealed = st.revealed_answers.clone();
+    let has_transcript = st.active_note_transcript.is_some();
+    let note_id = note.id.clone();
+
+    let note_for_md = note.clone();
+    let state_md = app_state.clone();
+    let state_tr = app_state.clone();
+    let state_move = app_state.clone();
+    let state_regen = app_state.clone();
+    let state_del = app_state.clone();
+    let note_id_move = note_id.clone();
+    let note_id_del = note_id.clone();
+
+    let header_bar = div()
+        .w_full()
+        .h(px(46.0))
+        .px(px(20.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .bar_surface(cx)
+        .border_b_1()
+        .border_color(theme.title_bar_border)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .when_some(note.module_code.clone(), |d, code| {
+                    d.child(Badge::text(code))
+                })
+                .child(
+                    ClippedText::new("reader-bar-title", note.title.clone())
+                        .text_step(Text::Label, theme.font_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    Button::new("reader-copy-md")
+                        .secondary()
+                        .small()
+                        .icon(Icon::Copy)
+                        .label("Markdown")
+                        .on_click(move |_, _, cx| {
+                            let md = to_markdown(&note_for_md);
+                            cx.write_to_clipboard(ClipboardItem::new_string(md));
+                            state_md.update(cx, |st, cx| {
+                                st.push_toast(
+                                    "Copied full note as Markdown",
+                                    None,
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .when(has_transcript, |d| {
+                    d.child(
+                        Button::new("reader-transcript")
+                            .ghost()
+                            .small()
+                            .icon(Icon::FileText)
+                            .label("Transcript")
+                            .on_click(move |_, _, cx| {
+                                state_tr.update(cx, |st, cx| {
+                                    st.open_modal(ActiveModal::TranscriptViewer, cx);
+                                });
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("reader-move")
+                        .ghost()
+                        .small()
+                        .icon(Icon::MoveFolder)
+                        .label("Move")
+                        .on_click(move |_, _, cx| {
+                            state_move.update(cx, |st, cx| {
+                                st.open_modal(ActiveModal::MoveModule(note_id_move.clone()), cx);
+                            });
+                        }),
+                )
+                .when(has_transcript, |d| {
+                    d.child(
+                        Button::new("reader-regen")
+                            .ghost()
+                            .small()
+                            .icon(Icon::Refresh)
+                            .aria_label_text("Regenerate notes with Hydrogen High")
+                            .on_click(move |_, _, cx| {
+                                state_regen.update(cx, |st, cx| st.regenerate_active_note(cx));
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("reader-delete")
+                        .ghost()
+                        .small()
+                        .icon(Icon::Trash)
+                        .aria_label_text("Delete note")
+                        .on_click(move |_, _, cx| {
+                            state_del.update(cx, |st, cx| st.delete_note(&note_id_del, cx));
+                        }),
+                ),
+        );
+
+    // Reading body column
+    let mut article = div()
+        .w_full()
+        .max_w(px(780.0))
+        .mx_auto()
+        .px(px(28.0))
+        .py(px(28.0))
+        .flex()
+        .flex_col()
+        .gap(px(26.0))
+        .child(render_hero(&note, cx));
+
+    for (sec_idx, section) in note.sections.iter().enumerate() {
+        let mut sec_el = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .pb(px(6.0))
+                    .border_b_1()
+                    .border_color(theme.table_row_border)
+                    .child(
+                        div()
+                            .text_size(Text::Title.size(theme.font_size))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child(section.heading.clone()),
+                    )
+                    .when_some(section.summary.clone(), |d, summary| {
+                        d.child(
+                            div()
+                                .text_step(Text::Small, theme.font_size)
+                                .text_color(theme.muted_foreground)
+                                .child(summary),
+                        )
+                    }),
+            );
+
+        for (blk_idx, block) in section.blocks.iter().enumerate() {
+            let key = format!("{}-{sec_idx}-{blk_idx}", note.id);
+            sec_el = sec_el.child(render_block(&key, block, app_state, cx));
+        }
+
+        article = article.child(sec_el);
+    }
+
+    if !note.glossary.is_empty() {
+        article = article.child(render_glossary(&note.glossary, cx));
+    }
+
+    if !note.self_check.is_empty() {
+        article = article.child(render_self_check(&note.self_check, &revealed, app_state, cx));
+    }
+
+    // Bottom breathing room
+    article = article.child(div().h(px(64.0)));
+
+    let show_outline = room.at_least(Room::Wide) && !note.sections.is_empty();
+    let total_sections = note.sections.len().max(1);
+
+    let outline_rail = show_outline.then(|| {
+        let mut items = Vec::new();
+        for (i, sec) in note.sections.iter().enumerate() {
+            let scroll = reader_scroll.clone();
+            let est_y = px(260.0 + i as f32 * 520.0);
+            items.push(
+                div()
+                    .id(SharedString::from(format!("toc-{i}-{}", sec.id)))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(theme.radius)
+                    .text_step(Text::Small, theme.font_size)
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.table_hover).text_color(theme.foreground))
+                    .on_click(move |_, _, _| {
+                        scroll.scroll_to_y(est_y);
+                    })
+                    .child(
+                        ClippedText::new(
+                            SharedString::from(format!("toc-txt-{i}")),
+                            sec.heading.clone(),
+                        ),
+                    ),
+            );
+        }
+        if !note.glossary.is_empty() {
+            let scroll = reader_scroll.clone();
+            let est_y = px(260.0 + total_sections as f32 * 520.0);
+            items.push(
+                div()
+                    .id("toc-glossary")
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(theme.radius)
+                    .text_step(Text::Small, theme.font_size)
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.table_hover).text_color(theme.foreground))
+                    .on_click(move |_, _, _| {
+                        scroll.scroll_to_y(est_y);
+                    })
+                    .child("Glossary & Key Terms"),
+            );
+        }
+        if !note.self_check.is_empty() {
+            let scroll = reader_scroll.clone();
+            let est_y = px(260.0 + (total_sections + 1) as f32 * 540.0);
+            items.push(
+                div()
+                    .id("toc-self-check")
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(theme.radius)
+                    .text_step(Text::Small, theme.font_size)
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.table_hover).text_color(theme.foreground))
+                    .on_click(move |_, _, _| {
+                        scroll.scroll_to_y(est_y);
+                    })
+                    .child("Self-Check Recall"),
+            );
+        }
+
+        div()
+            .w(px(210.0))
+            .flex_shrink_0()
+            .h_full()
+            .border_l_1()
+            .border_color(theme.sidebar_border)
+            .px(px(12.0))
+            .py(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(6.0))
+                    .text_step(Text::Tiny, theme.font_size)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child("ON THIS LECTURE"),
+            )
+            .children(items)
+    });
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(theme.background)
+        .child(header_bar)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(
+                            Scroller::new("note-reader-scroller", reader_scroll)
+                                .always_bounce(true)
+                                .child(article),
+                        ),
+                )
+                .when_some(outline_rail, |row, rail| row.child(rail)),
+        )
+}
