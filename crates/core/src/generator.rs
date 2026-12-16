@@ -200,14 +200,14 @@ async fn run_agy_once(
     cancel_rx: &mut Option<oneshot::Receiver<()>>,
 ) -> Result<String, GeneratorError> {
     let mut cmd = Command::new(agy_binary);
-    cmd.arg("--print")
-        .arg("--model")
+    cmd.arg("--model")
         .arg(model)
         .arg("--disable-slash-commands")
         .arg("--output-format")
         .arg("json")
         .arg("--json-schema")
         .arg(schema_path)
+        .arg("--print=Distil the lecture transcript provided on stdin into a single JSON object matching the JSON schema.")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -359,5 +359,34 @@ mod tests {
         .to_string();
         let unwrapped = parse_generated_payload(&wrapped).unwrap();
         assert_eq!(unwrapped.title, "Binary Heaps");
+    }
+
+    #[tokio::test]
+    #[ignore = "invokes local agy CLI with network access"]
+    async fn smoke_test_real_agy_hydrogen_high() {
+        let req = GenerationRequest {
+            lecture_title: "Binary Search Trees".into(),
+            module_code: Some("CSC2032".into()),
+            module_name: "CSC2032 — Algorithm Design".into(),
+            lecture_date: Some("2026-10-20".into()),
+            duration_minutes: Some(50),
+            source: NoteSource::LocalImport {
+                filename: "smoke.txt".into(),
+            },
+            transcript_text: "Good morning everyone, can you hear me at the back? Great. \
+                Remember coursework is due Friday. Okay, today we study Binary Search Trees. \
+                The BST invariant states that for every node x, all keys in x.left are strictly \
+                less than x.key and all keys in x.right are greater than or equal to x.key. \
+                Search, insert, and delete run in O(h) time where h is the height of the tree: \
+                O(log n) when balanced, O(n) worst case on sorted input."
+                .into(),
+        };
+        let note = generate_study_note(DEFAULT_AGY_BINARY, DEFAULT_MODEL, &req, None)
+            .await
+            .expect("agy Hydrogen High generation should succeed");
+        assert!(!note.title.is_empty());
+        assert!(!note.tldr.is_empty());
+        assert!(!note.sections.is_empty());
+        assert_eq!(note.model, DEFAULT_MODEL);
     }
 }
