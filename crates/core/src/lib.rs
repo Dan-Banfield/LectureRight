@@ -1,1 +1,4 @@
-//! Pure-Rust domain models, StudyNote AST, Panopto client, agy generator, and XDG storage.
+//! Pure-Rust domain models, StudyNote AST, LaTeX math parser, diagram layout,
+//! Panopto ReCap client, agy Hydrogen High generator, and local XDG storage.
+
+pub mod note;
