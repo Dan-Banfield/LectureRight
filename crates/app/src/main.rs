@@ -44,6 +44,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_id: Some("lectureright".into()),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("LectureRight".into()),
                 appears_transparent: true,
@@ -52,8 +53,13 @@ fn main() {
             ..Default::default()
         };
 
-        cx.open_window(options, move |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             cx.new(|cx| LectureRightShell::new(app_state.clone(), window, cx))
+        });
+        cx.spawn(async move |_| {
+            if let Err(err) = open_task.await {
+                eprintln!("LectureRight failed to open window: {err:?}");
+            }
         })
         .detach();
 
