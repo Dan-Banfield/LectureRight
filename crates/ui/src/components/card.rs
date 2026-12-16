@@ -164,18 +164,18 @@ impl RenderOnce for Card {
                 if !hovered {
                     press_hover.update(cx, |p, _| p.cancel());
                 }
-                window.request_animation_frame();
+                window.refresh();
             })
             .when(on_click.is_some(), |d| {
                 d.cursor_pointer()
                     .when((scale - 1.0).abs() > 0.0005, |d| d.layer_scale(scale))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         press_down.update(cx, |p, _| p.down());
-                        window.request_animation_frame();
+                        window.refresh();
                     })
                     .on_mouse_up(MouseButton::Left, move |_, window, cx| {
                         press_up.update(cx, |p, _| p.up());
-                        window.request_animation_frame();
+                        window.refresh();
                     })
                     .when_some(on_click, |d, handler| {
                         d.on_click(move |event, window, cx| handler(event, window, cx))

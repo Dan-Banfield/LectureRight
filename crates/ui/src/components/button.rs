@@ -295,15 +295,15 @@ impl RenderOnce for Button {
                         if !hovered {
                             press_for_hover.update(cx, |p, _| p.cancel());
                         }
-                        window.request_animation_frame();
+                        window.refresh();
                     })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         press_for_down.update(cx, |p, _| p.down());
-                        window.request_animation_frame();
+                        window.refresh();
                     })
                     .on_mouse_up(MouseButton::Left, move |_, window, cx| {
                         press_for_up.update(cx, |p, _| p.up());
-                        window.request_animation_frame();
+                        window.refresh();
                     })
                     .when_some(on_click, |d, handler| {
                         d.on_click(move |event, window, cx| handler(event, window, cx))

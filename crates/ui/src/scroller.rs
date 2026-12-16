@@ -105,7 +105,7 @@ impl Scrollbar {
         self.handle.set_offset(point(px(0.0), px(clamped)));
     }
 
-    fn on_wheel(&self, event: &ScrollEvent, always_bounce: bool, window: &Window, cx: &App) {
+    fn on_wheel(&self, event: &ScrollEvent, always_bounce: bool, window: &mut Window, cx: &App) {
         let mut st = self.elastic.borrow_mut();
         st.last_scroll_activity = Some(Instant::now());
 
@@ -166,7 +166,7 @@ impl Scrollbar {
                                 st.visual.jump(mapped);
                                 st.velocity = (dy / dt).clamp(-2500.0, 2500.0);
                             }
-                            window.request_animation_frame();
+                            window.refresh();
                         }
                     } else if pushing_past_top || pushing_past_bottom {
                         // Ballistic momentum bounce after fingers lifted.
@@ -174,7 +174,7 @@ impl Scrollbar {
                         let cap = viewport * 0.15;
                         if st.visual.position().abs() < cap {
                             st.visual.add_velocity(impulse * 0.25);
-                            window.request_animation_frame();
+                            window.refresh();
                         }
                     }
                 }
@@ -183,7 +183,7 @@ impl Scrollbar {
                     let v = st.velocity.clamp(-2500.0, 2500.0);
                     st.raw_pull = 0.0;
                     st.visual.set_velocity(v * 0.35);
-                    window.request_animation_frame();
+                    window.refresh();
                 }
             }
         } else if pushing_past_top || pushing_past_bottom {
@@ -191,7 +191,7 @@ impl Scrollbar {
             let sign = dy.signum();
             if st.visual.position().abs() < 44.0 {
                 st.visual.add_velocity(sign * 340.0);
-                window.request_animation_frame();
+                window.refresh();
             }
         }
     }

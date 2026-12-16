@@ -123,7 +123,7 @@ impl RenderOnce for OptionCard {
             .aria_label(self.label)
             .on_hover(move |hovered, window, cx| {
                 glow_hover.update(cx, |g, _| g.set_hovered(*hovered));
-                window.request_animation_frame();
+                window.refresh();
             })
             .when_some(self.on_click, |d, handler| {
                 d.on_click(move |event, window, cx| handler(event, window, cx))
