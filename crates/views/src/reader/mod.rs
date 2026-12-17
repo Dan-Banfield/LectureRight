@@ -22,6 +22,8 @@ pub fn render_note_reader(
     app_state: &Entity<AppState>,
     reader_scroll: &Scrollbar,
     room: Room,
+    reader_mode: bool,
+    toggle: Button,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
@@ -48,6 +50,7 @@ pub fn render_note_reader(
     let note_id_move = note_id.clone();
     let note_id_del = note_id.clone();
 
+    let mut toggle = Some(toggle);
     let header_bar = div()
         .w_full()
         .h(px(46.0))
@@ -60,6 +63,13 @@ pub fn render_note_reader(
         .justify_between()
         .gap(px(12.0))
         .bar_surface(cx)
+        .when(
+            st.library
+                .notes
+                .iter()
+                .any(|n| n.id == note_id && st.library.completed.contains(&n.completion_key())),
+            |bar| bar.bg(theme.status_success.opacity(0.12)),
+        )
         .border_b_1()
         .border_color(theme.title_bar_border)
         .child(
@@ -83,9 +93,20 @@ pub fn render_note_reader(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
+                .when(!reader_mode, |bar| bar.children(toggle.take().map(Button::ghost)))
+                .when_some(
+                    st.library.notes.iter().find(|n| n.id == note_id),
+                    |bar, summary| {
+                        bar.child(
+                            crate::completion_button(app_state, summary.completion_key(), cx)
+                                .ghost()
+                                .selected(false),
+                        )
+                    },
+                )
                 .child(
                     Button::new("reader-copy-md")
-                        .secondary()
+                        .ghost()
                         .small()
                         .icon(Icon::Copy)
                         .label("Markdown")
@@ -198,7 +219,7 @@ pub fn render_note_reader(
         article = article.child(sec_el);
     }
 
-    if !note.glossary.is_empty() {
+    if !reader_mode && !note.glossary.is_empty() {
         article = article.child(render_glossary(&note.glossary, cx));
     }
 
@@ -214,7 +235,7 @@ pub fn render_note_reader(
     // Bottom breathing room
     article = article.child(div().h(px(64.0)));
 
-    let show_outline = room.at_least(Room::Wide) && !note.sections.is_empty();
+    let show_outline = reader_mode || (room.at_least(Room::Wide) && !note.sections.is_empty());
     let total_sections = note.sections.len().max(1);
 
     let outline_rail = show_outline.then(|| {
@@ -241,7 +262,7 @@ pub fn render_note_reader(
                     )),
             );
         }
-        if !note.glossary.is_empty() {
+        if !reader_mode && !note.glossary.is_empty() {
             let scroll = reader_scroll.clone();
             let est_y = px(260.0 + total_sections as f32 * 520.0);
             items.push(
@@ -262,7 +283,12 @@ pub fn render_note_reader(
         }
         if !note.self_check.is_empty() {
             let scroll = reader_scroll.clone();
-            let est_y = px(260.0 + (total_sections + 1) as f32 * 540.0);
+            let glossary_offset = if !reader_mode && !note.glossary.is_empty() {
+                540.0
+            } else {
+                0.0
+            };
+            let est_y = px(260.0 + total_sections as f32 * 520.0 + glossary_offset);
             items.push(
                 div()
                     .id("toc-self-check")
@@ -281,7 +307,7 @@ pub fn render_note_reader(
         }
 
         div()
-            .w(px(210.0))
+            .w(px(if reader_mode { 320.0 } else { 210.0 }))
             .flex_shrink_0()
             .h_full()
             .border_l_1()
@@ -291,16 +317,29 @@ pub fn render_note_reader(
             .flex()
             .flex_col()
             .gap(px(4.0))
+            .children(toggle.take().map(|button| {
+                div().flex_none().px(px(8.0)).pb(px(12.0)).child(button.large())
+            }))
             .child(
                 div()
-                    .px(px(8.0))
-                    .pb(px(6.0))
-                    .text_step(Text::Tiny, theme.font_size)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child("ON THIS LECTURE"),
+                    .id(SharedString::from(format!("outline-{}", note.id)))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .pb(px(6.0))
+                            .text_step(Text::Tiny, theme.font_size)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("ON THIS LECTURE"),
+                    )
+                    .children(items)
+                    .when(reader_mode && !note.glossary.is_empty(), |rail| {
+                        rail.child(render_glossary(&note.glossary, cx))
+                    }),
             )
-            .children(items)
     });
 
     div()
@@ -308,7 +347,7 @@ pub fn render_note_reader(
         .flex()
         .flex_col()
         .bg(theme.background)
-        .child(header_bar)
+        .when(!reader_mode, |d| d.child(header_bar))
         .child(
             div()
                 .flex_1()

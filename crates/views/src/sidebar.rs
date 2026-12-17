@@ -24,7 +24,6 @@ pub fn render_sidebar(
     let lecture_count = st.recap_lectures.len();
 
     let st_recap = app_state.clone();
-    let st_import = app_state.clone();
 
     let mut module_list = div()
         .w_full()
@@ -61,42 +60,17 @@ pub fn render_sidebar(
                         .on_click(move |_, _, cx| {
                             st_recap.update(cx, |s, cx| s.open_recap_browser(cx));
                         }),
-                )
-                .child(
-                    Button::new("sb-import")
-                        .ghost()
-                        .icon(Icon::Upload)
-                        .label("Import Transcript")
-                        .w_full()
-                        .justify_start()
-                        .on_click(move |_, _, cx| {
-                            st_import.update(cx, |s, cx| {
-                                s.open_modal(ActiveModal::ImportTranscript, cx);
-                            });
-                        }),
                 ),
         );
 
-    let mut folders_section = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .px(px(8.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_step(Text::Tiny, theme.font_size)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted_foreground)
-                        .child("MODULE FOLDERS"),
-                )
-                .child(Badge::text(format!("{}", library.notes.len()))),
-        );
+    let mut folders_section = div().flex().flex_col().gap(px(6.0)).child(
+        div()
+            .px(px(8.0))
+            .text_step(Text::Tiny, theme.font_size)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.muted_foreground)
+            .child("MODULE FOLDERS"),
+    );
 
     if library.modules.is_empty() {
         folders_section = folders_section.child(
@@ -199,6 +173,7 @@ pub fn render_sidebar(
                 let mut note_rows = div().pl(px(14.0)).flex().flex_col().gap(px(2.0));
                 for note in notes {
                     let is_active = active_route == Route::NoteReader(note.id.clone());
+                    let completed = library.completed.contains(&note.completion_key());
                     let note_id = note.id.clone();
                     let st_open = app_state.clone();
                     note_rows = note_rows.child(
@@ -213,14 +188,28 @@ pub fn render_sidebar(
                             .rounded(theme.radius)
                             .cursor_pointer()
                             .when(is_active, |d| d.bg(theme.sidebar_accent))
-                            .when(!is_active, |d| d.hover(|s| s.bg(theme.table_hover)))
+                            .when(completed, |d| {
+                                d.bg(theme.status_success.opacity(if is_active {
+                                    0.24
+                                } else {
+                                    0.12
+                                }))
+                                .hover(|s| s.bg(theme.status_success.opacity(0.20)))
+                            })
+                            .when(!is_active && !completed, |d| {
+                                d.hover(|s| s.bg(theme.table_hover))
+                            })
                             .on_click(move |_, _, cx| {
                                 st_open.update(cx, |s, cx| s.open_note(&note_id, cx));
                             })
                             .child(
                                 ClippedText::new(
                                     SharedString::from(format!("sb-note-title-{}", note.id)),
-                                    note.title.clone(),
+                                    if completed {
+                                        format!("✓ {}", note.title)
+                                    } else {
+                                        note.title.clone()
+                                    },
                                 )
                                 .text_step(Text::Small, theme.font_size)
                                 .font_weight(if is_active {

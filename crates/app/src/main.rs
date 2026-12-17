@@ -15,6 +15,15 @@ const INTER_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-Bold.ttf")
 const INTER_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/Inter-Italic.ttf");
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(lectureright_core::transcription::WORKER.as_ref())
+    {
+        if let Err(error) = lectureright_core::transcription::worker() {
+            eprintln!("Transcription failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

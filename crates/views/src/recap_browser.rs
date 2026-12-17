@@ -45,7 +45,6 @@ pub fn render_recap_browser(
         let signing_in = matches!(auth, AuthStatus::SigningIn);
         let st_sso = app_state.clone();
         let st_cookie = app_state.clone();
-        let st_import = app_state.clone();
 
         return div()
             .size_full()
@@ -91,7 +90,7 @@ pub fn render_recap_browser(
                                     .line_height(relative(1.5))
                                     .text_color(theme.muted_foreground)
                                     .child(format!(
-                                        "Connect to {host} to browse your recorded lectures, download transcripts automatically, and distil exam-ready study notes using your local Antigravity CLI."
+                                        "Connect to {host} to browse your recorded lectures, transcribe lecture audio locally, and distil exam-ready study notes using your local Antigravity CLI."
                                     )),
                             ),
                     )
@@ -143,18 +142,6 @@ pub fn render_recap_browser(
                                             .on_click(move |_, _, cx| {
                                                 st_cookie.update(cx, |s, cx| {
                                                     s.open_modal(ActiveModal::PasteCookie, cx);
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("onboard-import")
-                                            .outline()
-                                            .icon(Icon::Upload)
-                                            .label("Import Local Transcript")
-                                            .flex_1()
-                                            .on_click(move |_, _, cx| {
-                                                st_import.update(cx, |s, cx| {
-                                                    s.open_modal(ActiveModal::ImportTranscript, cx);
                                                 });
                                             }),
                                     ),
@@ -262,71 +249,74 @@ pub fn render_recap_browser(
                         ),
                 ),
         )
-        .when_some(generation_banner.clone(), |d, (title, module, stage, prog, _)| {
-            d.child(
-                div()
-                    .w_full()
-                    .p(px(14.0))
-                    .rounded(theme.radius)
-                    .bg(theme.table_active)
-                    .border_1()
-                    .border_color(theme.table_active_border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_step(Text::Label, theme.font_size)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(format!("{stage} — {title}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_step(Text::Small, theme.font_size)
-                                            .text_color(theme.muted_foreground)
-                                            .child(module),
-                                    ),
-                            )
-                            .child(
-                                Button::new("gen-cancel")
-                                    .outline()
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(move |_, _, cx| {
-                                        st_cancel.update(cx, |s, cx| s.cancel_generation(cx));
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.0))
-                            .rounded(px(999.0))
-                            .bg(theme.muted)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(prog))
-                                    .rounded(px(999.0))
-                                    .bg(theme.progress_bar),
-                            ),
-                    ),
-            )
-        })
+        .when_some(
+            generation_banner.clone(),
+            |d, (title, module, stage, prog, _)| {
+                d.child(
+                    div()
+                        .w_full()
+                        .p(px(14.0))
+                        .rounded(theme.radius)
+                        .bg(theme.table_active)
+                        .border_1()
+                        .border_color(theme.table_active_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_step(Text::Label, theme.font_size)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(format!("{stage} — {title}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_step(Text::Small, theme.font_size)
+                                                .text_color(theme.muted_foreground)
+                                                .child(module),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("gen-cancel")
+                                        .outline()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(move |_, _, cx| {
+                                            st_cancel.update(cx, |s, cx| s.cancel_generation(cx));
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded(px(999.0))
+                                .bg(theme.muted)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(prog))
+                                        .rounded(px(999.0))
+                                        .bg(theme.progress_bar),
+                                ),
+                        ),
+                )
+            },
+        )
         .when_some(error, |d, err| {
             d.child(
                 div()
@@ -397,7 +387,7 @@ pub fn render_recap_browser(
                     div()
                         .text_step(Text::Small, theme.font_size)
                         .text_color(theme.muted_foreground)
-                        .child("Try clearing your search filter, hitting Refresh, or importing a local transcript."),
+                        .child("Try clearing your search filter or clicking Refresh."),
                 ),
         );
     } else {
@@ -473,20 +463,35 @@ pub fn render_recap_browser(
 
             list_col = list_col.child(
                 Card::new(SharedString::from(format!("lec-{}", lec.id)), lec.title)
+                    .when(
+                        library.completed.contains(&format!("session:{}", lec.id)),
+                        |card| {
+                            card.bg(theme.status_success.opacity(0.12))
+                                .border_color(theme.status_success.opacity(0.35))
+                        },
+                    )
                     .meta(meta_parts.join(" · "))
-                    .trailing(trailing),
+                    .trailing(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(crate::completion_button(
+                                app_state,
+                                format!("session:{}", lec.id),
+                                cx,
+                            ))
+                            .child(trailing),
+                    ),
             );
         }
     }
 
     list_col = list_col.child(div().h(px(40.0)));
 
-    div()
-        .size_full()
-        .bg(theme.background)
-        .child(
-            Scroller::new("recap-browser-scroller", browser_scroll)
-                .always_bounce(true)
-                .child(list_col),
-        )
+    div().size_full().bg(theme.background).child(
+        Scroller::new("recap-browser-scroller", browser_scroll)
+            .always_bounce(true)
+            .child(list_col),
+    )
 }

@@ -680,7 +680,7 @@ pub fn dijkstra(adj: &[Vec<(usize, u64)>], start: usize) -> Vec<u64> {
                         body: vec![
                             InlineSpan::Text("This sample note demonstrates every custom LectureRight block (headings, inline math, 2D equations, flowcharts, syntax-highlighted code, callouts, tables, timelines, glossary, and self-check cards). Click ".to_string()),
                             InlineSpan::Bold("All Lectures".to_string()),
-                            InlineSpan::Text(" in the sidebar to sign into Newcastle ReCap or import a local transcript.".to_string()),
+                            InlineSpan::Text(" in the sidebar to sign into Newcastle ReCap.".to_string()),
                         ],
                         bullets: vec![],
                     },

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Optional Vulkan backend for LectureRight. No system-wide install.
+set -euo pipefail
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+git clone --quiet --revision=ce4f29cd5a7b810166292fcf2bb0f7fb9918c60e --depth=1 https://github.com/KhronosGroup/SPIRV-Headers.git headers
+git clone --quiet --revision=c331e9ca30b539cb5104150cabd654b6d6cd011c --depth=1 https://github.com/ggml-org/whisper.cpp.git whisper
+cmake -S headers -B headers-build -DCMAKE_INSTALL_PREFIX="$work/prefix"
+cmake --install headers-build
+cmake -S whisper -B build -DCMAKE_PREFIX_PATH="$work/prefix" \
+    -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+cmake --build build --target whisper-cli -j4
+install -Dm755 build/bin/whisper-cli "${XDG_DATA_HOME:-$HOME/.local/share}/lectureright/bin/whisper-cli"

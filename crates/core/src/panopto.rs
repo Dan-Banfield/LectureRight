@@ -130,8 +130,6 @@ pub struct Transcript {
 pub enum PanoptoError {
     #[error("Panopto session expired or not signed in — please sign in again")]
     SessionExpired,
-    #[error("No transcript or captions are available for this lecture on Panopto")]
-    NoTranscriptAvailable,
     #[error("Network error contacting Panopto: {0}")]
     Network(String),
     #[error("Unexpected Panopto response: {0}")]
@@ -266,9 +264,13 @@ impl PanoptoClient {
             if id.is_empty() {
                 continue;
             }
-            let title = json_str(item, "SessionName").unwrap_or_else(|| "Untitled Lecture".into());
+            let title = search_label(
+                &json_str(item, "SessionName").unwrap_or_else(|| "Untitled Lecture".into()),
+            );
             let fid = json_str(item, "FolderID").unwrap_or_else(|| "general".into());
-            let raw_folder = json_str(item, "FolderName").unwrap_or_else(|| "General".into());
+            let raw_folder = search_label(
+                &json_str(item, "FolderName").unwrap_or_else(|| "General".into()),
+            );
             let (module_code, module_name) = normalize_module_name(&raw_folder);
             let duration_seconds = item
                 .get("Duration")
@@ -364,70 +366,7 @@ impl PanoptoClient {
         Ok(out)
     }
 
-    /// Download and clean the transcript for a Panopto session using authenticated cookies.
-    pub async fn download_transcript(&self, session_id: &str) -> Result<Transcript, PanoptoError> {
-        let candidates = [
-            format!(
-                "https://{}/Panopto/Pages/Transcription/GenerateSRT.ashx?id={session_id}&language=0",
-                self.session.host
-            ),
-            format!(
-                "https://{}/Panopto/Pages/Transcription/GenerateSRT.ashx?id={session_id}",
-                self.session.host
-            ),
-            format!(
-                "https://{}/Panopto/Pages/Transcription/GenerateSRT.ashx?id={session_id}&language=1",
-                self.session.host
-            ),
-        ];
-
-        for url in &candidates {
-            let headers = self.base_headers()?;
-            let resp = self
-                .http
-                .get(url)
-                .headers(headers)
-                .send()
-                .await
-                .map_err(|e| PanoptoError::Network(e.to_string()))?;
-
-            if resp.status().is_redirection() || resp.status().as_u16() == 401 {
-                return Err(PanoptoError::SessionExpired);
-            }
-            if !resp.status().is_success() {
-                continue;
-            }
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| PanoptoError::Network(e.to_string()))?;
-            let trimmed = text.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with("<!DOCTYPE")
-                || trimmed.starts_with("<html")
-            {
-                continue;
-            }
-            let transcript = parse_transcript_text(trimmed);
-            if !transcript.plain_text.is_empty() {
-                return Ok(transcript);
-            }
-        }
-
-        // Fallback: DeliveryInfo.aspx JSON captions payload.
-        if let Some(transcript) = self.fetch_delivery_info_captions(session_id).await? {
-            if !transcript.plain_text.is_empty() {
-                return Ok(transcript);
-            }
-        }
-
-        Err(PanoptoError::NoTranscriptAvailable)
-    }
-
-    async fn fetch_delivery_info_captions(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<Transcript>, PanoptoError> {
+    async fn delivery(&self, session_id: &str) -> Result<Value, PanoptoError> {
         let url = format!(
             "https://{}/Panopto/Pages/Viewer/DeliveryInfo.aspx",
             self.session.host
@@ -439,7 +378,7 @@ impl PanoptoClient {
         );
 
         let form = format!(
-            "deliveryId={session_id}&invocationId=&isLiveNotes=false&refreshAuthCookie=true&isActiveBroadcast=false&isEditing=false&isKollectiveAgentInstalled=false&isEmbed=false&responseType=json&getCaptions=true"
+            "deliveryId={session_id}&invocationId=&isLiveNotes=false&refreshAuthCookie=true&isActiveBroadcast=false&isEditing=false&isKollectiveAgentInstalled=false&isEmbed=false&responseType=json&getCaptions=false"
         );
         let resp = self
             .http
@@ -453,49 +392,35 @@ impl PanoptoClient {
         if resp.status().is_redirection() || resp.status().as_u16() == 401 {
             return Err(PanoptoError::SessionExpired);
         }
-        if !resp.status().is_success() {
-            return Ok(None);
-        }
-        let parsed: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(_) => return Ok(None),
-        };
+        let info: Value = resp
+            .error_for_status()
+            .map_err(|e| PanoptoError::Network(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| PanoptoError::Parse(e.to_string()))?;
+        info.get("Delivery")
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| PanoptoError::Parse("Recording unavailable. Check ReCap access.".into()))
+    }
 
-        // Check inline Captions array or AvailableCaptions download URL.
-        if let Some(arr) = parsed
-            .pointer("/Delivery/Captions")
-            .or_else(|| parsed.get("Captions"))
-            .and_then(Value::as_array)
-        {
-            let mut segments = Vec::new();
-            for item in arr {
-                let text = json_str(item, "Caption")
-                    .or_else(|| json_str(item, "Text"))
-                    .unwrap_or_default();
-                let start = item
-                    .get("Time")
-                    .and_then(Value::as_f64)
-                    .map(|t| t.max(0.0) as u64)
-                    .unwrap_or(0);
-                let clean = clean_caption_line(&text);
-                if !clean.is_empty() {
-                    segments.push(TranscriptSegment {
-                        start_seconds: start,
-                        text: clean,
-                    });
-                }
-            }
-            if !segments.is_empty() {
-                let plain = merge_segments(&segments);
-                return Ok(Some(Transcript {
-                    raw: serde_json::to_string(&arr).unwrap_or_default(),
-                    segments,
-                    plain_text: plain,
-                }));
+    /// Decode the preferred ReCap stream into private, temporary 16 kHz mono PCM.
+    pub async fn download_audio(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<tempfile::NamedTempFile> {
+        let delivery = self.delivery(session_id).await?;
+        let streams = audio_sources(&delivery);
+        anyhow::ensure!(
+            !streams.is_empty(),
+            "No playable recording available. Check access in ReCap."
+        );
+        for source in streams {
+            if let Some(audio) = decode_audio(&source).await? {
+                return Ok(audio);
             }
         }
-
-        Ok(None)
+        anyhow::bail!("Could not read the lecture audio. Check playback in ReCap and try again.")
     }
 
     /// Build a cookie-redacted diagnostic report safe to copy or share when debugging a tenant.
@@ -528,6 +453,97 @@ impl PanoptoClient {
         }
         lines.join("\n")
     }
+}
+
+// ReCap wraps matches in HTML when a search query is active.
+fn search_label(raw: &str) -> String {
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    TAG.get_or_init(|| Regex::new(r"(?i)</?span\b[^>]*>").unwrap())
+        .replace_all(raw, "")
+        .into_owned()
+}
+
+fn audio_sources(delivery: &Value) -> Vec<String> {
+    let mut sources = Vec::new();
+    for key in ["PodcastStreams", "Streams"] {
+        for stream in delivery[key].as_array().into_iter().flatten() {
+            let tag = stream["Tag"].as_str().unwrap_or("").to_ascii_lowercase();
+            let rank = if tag.contains("audio") {
+                0
+            } else if key == "PodcastStreams" {
+                1
+            } else if tag.contains("primary") {
+                2
+            } else {
+                3
+            };
+            for field in ["StreamHttpUrl", "StreamUrl"] {
+                let Some(url) = stream[field].as_str() else {
+                    continue;
+                };
+                if url.starts_with("https://")
+                    && !url.contains(['\r', '\n', '\''])
+                    && reqwest::Url::parse(url).is_ok()
+                    && !sources.iter().any(|(_, s)| s == url)
+                {
+                    sources.push((rank, url.to_owned()));
+                }
+            }
+        }
+    }
+    sources.sort_by_key(|(rank, _)| *rank);
+    sources.into_iter().map(|(_, url)| url).collect()
+}
+
+async fn decode_audio(url: &str) -> anyhow::Result<Option<tempfile::NamedTempFile>> {
+    use anyhow::Context;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let audio = tempfile::Builder::new().suffix(".wav").tempfile()?;
+    // A one-entry playlist keeps signed media URLs out of process listings and logs.
+    let mut child = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "pipe,https,tls,tcp,crypto",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:a:0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "wav",
+            "-y",
+        ])
+        .arg(audio.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Could not start FFmpeg. Install ffmpeg to decode ReCap audio.")?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!("ffconcat version 1.0\nfile '{url}'\noption rw_timeout 30000000\n").as_bytes(),
+        )
+        .await?;
+    let status = tokio::time::timeout(Duration::from_secs(3600), child.wait())
+        .await
+        .context("ReCap audio download timed out")??;
+    Ok((status.success() && audio.as_file().metadata()?.len() > 32000).then_some(audio))
 }
 
 pub fn sanitize_host(raw: &str) -> String {
@@ -769,6 +785,57 @@ fn parse_panopto_date(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_search_highlights_before_prompting() {
+        assert_eq!(
+            search_label(r#"<span class="match">CSC2031</span> – Security"#),
+            "CSC2031 – Security"
+        );
+    }
+
+    #[test]
+    fn prefers_audio_over_podcast_and_visual_streams() {
+        let delivery = json!({
+            "PodcastStreams": [{"StreamUrl":"https://media.example/podcast.mp4"}],
+            "Streams": [
+                {"Tag":"object","StreamUrl":"https://media.example/slides"},
+                {"Tag":"AUDIO","StreamUrl":"https://media.example/audio.m3u8",
+                 "StreamHttpUrl":"https://media.example/audio.m3u8"}
+            ]
+        });
+        assert_eq!(audio_sources(&delivery), [
+            "https://media.example/audio.m3u8",
+            "https://media.example/podcast.mp4",
+            "https://media.example/slides",
+        ]);
+    }
+
+    #[test]
+    fn skips_missing_and_invalid_media_links() {
+        let delivery = json!({"Streams":[
+            {"StreamUrl":null},
+            {"StreamUrl":"file:///tmp/test"},
+            {"StreamUrl":"https://example.com/invalid\nfile 'other'"}
+        ]});
+        assert!(audio_sources(&delivery).is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in ReCap account and downloads a lecture"]
+    async fn download_real_audio() -> anyhow::Result<()> {
+        let store = crate::storage::Storage::default_xdg()?;
+        let client = PanoptoClient::new(store.load_session().expect("Sign in to ReCap first"))?;
+        let (lectures, _) = client.list_lectures(None, None, 0, 1).await?;
+        let lecture = lectures.first().expect("No lectures");
+        let audio = client.download_audio(&lecture.id).await?;
+        let seconds = audio.as_file().metadata()?.len() / 32000;
+        assert!(seconds > 0);
+        if let Some(duration) = lecture.duration_seconds {
+            assert!(seconds.abs_diff(duration) < 10);
+        }
+        Ok(())
+    }
 
     #[test]
     fn normalizes_newcastle_module_folders() {

@@ -84,9 +84,26 @@ pub struct NoteSummary {
 pub struct LibraryIndex {
     pub modules: Vec<ModuleFolder>,
     pub notes: Vec<NoteSummary>,
+    #[serde(default)]
+    pub completed: std::collections::BTreeSet<String>,
+}
+
+impl NoteSummary {
+    pub fn completion_key(&self) -> String {
+        match &self.panopto_session_id {
+            Some(id) => format!("session:{id}"),
+            None => format!("note:{}", self.id),
+        }
+    }
 }
 
 impl LibraryIndex {
+    pub fn toggle_completed(&mut self, key: &str) {
+        if !self.completed.remove(key) {
+            self.completed.insert(key.to_owned());
+        }
+    }
+
     pub fn find_note_by_session(&self, session_id: &str) -> Option<&NoteSummary> {
         self.notes
             .iter()
@@ -277,17 +294,17 @@ impl Storage {
         let mut index = self.load_library();
         if let Some(pos) = index.notes.iter().position(|n| n.id == note_id) {
             let removed = index.notes.remove(pos);
+            if removed.panopto_session_id.is_none() {
+                index.completed.remove(&removed.completion_key());
+            }
             let _ = fs::remove_file(self.note_path(&removed.module_id, note_id));
             let _ = fs::remove_file(self.transcript_path(note_id));
             // Keep module folders only if they still have notes.
             let used: BTreeMap<String, usize> =
-                index
-                    .notes
-                    .iter()
-                    .fold(BTreeMap::new(), |mut acc, n| {
-                        *acc.entry(n.module_id.clone()).or_default() += 1;
-                        acc
-                    });
+                index.notes.iter().fold(BTreeMap::new(), |mut acc, n| {
+                    *acc.entry(n.module_id.clone()).or_default() += 1;
+                    acc
+                });
             index.modules.retain(|m| used.contains_key(&m.id));
             self.save_library(&index)?;
         }
@@ -415,6 +432,22 @@ pub fn slugify(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_survives_library_updates_and_can_be_cleared() {
+        let dir = std::env::temp_dir().join(format!("lr-test-{}", uuid::Uuid::new_v4()));
+        let store = Storage::at_root(dir.clone()).unwrap();
+        let mut index: LibraryIndex = serde_json::from_str(r#"{"modules":[],"notes":[]}"#).unwrap();
+        assert!(index.completed.is_empty());
+        index.toggle_completed("session:123");
+        store.save_library(&index).unwrap();
+        let mut index = store.ensure_sample_note_if_empty().unwrap();
+        assert!(index.completed.contains("session:123"));
+        index.toggle_completed("session:123");
+        store.save_library(&index).unwrap();
+        assert!(store.load_library().completed.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn storage_roundtrip_and_0600_session_permissions() {

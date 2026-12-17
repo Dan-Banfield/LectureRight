@@ -23,16 +23,11 @@ use crate::reader::math::render_math_block;
 
 pub fn render_hero(note: &StudyNote, cx: &App) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let mut meta = Vec::new();
-    if let Some(date) = &note.lecture_date {
-        meta.push(date.clone());
-    }
-    if let Some(mins) = note.duration_minutes {
-        meta.push(format!("{mins} min"));
-    }
-    if !note.model.is_empty() {
-        meta.push(note.model.clone());
-    }
+    let minutes = lectureright_core::note::reading_minutes(note);
+    let timing = match note.duration_minutes {
+        Some(duration) => format!("{duration} min lecture · {minutes} min read"),
+        None => format!("{minutes} min read"),
+    };
 
     div()
         .w_full()
@@ -44,29 +39,10 @@ pub fn render_hero(note: &StudyNote, cx: &App) -> impl IntoElement {
         .border_color(theme.table_row_border)
         .child(
             div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    Badge::text(
-                        note.module_code
-                            .clone()
-                            .unwrap_or_else(|| note.module_name.clone()),
-                    )
-                    .tint(theme.status_info),
-                )
-                .when(!meta.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .ml_auto()
-                            .text_step(Text::Small, theme.font_size)
-                            .text_color(theme.muted_foreground)
-                            .tabular()
-                            .child(meta.join(" · ")),
-                    )
-                }),
+                .text_step(Text::Small, theme.font_size)
+                .text_color(theme.muted_foreground)
+                .tabular()
+                .child(timing),
         )
         .child(
             div()

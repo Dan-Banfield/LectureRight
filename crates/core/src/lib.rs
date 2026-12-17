@@ -5,3 +5,4 @@ pub mod generator;
 pub mod note;
 pub mod panopto;
 pub mod storage;
+pub mod transcription;

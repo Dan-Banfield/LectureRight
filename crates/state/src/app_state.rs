@@ -8,12 +8,12 @@ use gpui::Context;
 use lectureright_core::generator::{GenerationRequest, generate_study_note};
 use lectureright_core::note::{NoteSource, StudyNote};
 use lectureright_core::panopto::{
-    PanoptoClient, PanoptoSession, RecapFolder, RecapLecture, normalize_module_name,
-    parse_transcript_text, sanitize_host,
+    PanoptoClient, PanoptoSession, RecapFolder, RecapLecture, normalize_module_name, sanitize_host,
 };
 use lectureright_core::storage::{
     AppSettings, LibraryIndex, Storage, StoredRounding, StoredThemeMode,
 };
+use lectureright_core::transcription;
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -61,7 +61,6 @@ pub struct ToastItem {
 pub enum ActiveModal {
     None,
     PasteCookie,
-    ImportTranscript,
     QuickSwitcher,
     TranscriptViewer,
     MoveModule(String),
@@ -71,7 +70,9 @@ pub enum ActiveModal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GenerationStage {
-    DownloadingTranscript,
+    PreparingModels,
+    DownloadingAudio,
+    Transcribing,
     GeneratingNotes,
     Saving,
 }
@@ -79,7 +80,9 @@ pub enum GenerationStage {
 impl GenerationStage {
     pub fn label(self) -> &'static str {
         match self {
-            Self::DownloadingTranscript => "Downloading transcript…",
+            Self::PreparingModels => "Preparing Whisper models…",
+            Self::DownloadingAudio => "Downloading lecture audio…",
+            Self::Transcribing => "Transcribing locally with Small.en…",
             Self::GeneratingNotes => "Distilling with Hydrogen High…",
             Self::Saving => "Filing into module folder…",
         }
@@ -87,7 +90,9 @@ impl GenerationStage {
 
     pub fn progress(self) -> f32 {
         match self {
-            Self::DownloadingTranscript => 0.25,
+            Self::PreparingModels => 0.08,
+            Self::DownloadingAudio => 0.20,
+            Self::Transcribing => 0.40,
             Self::GeneratingNotes => 0.65,
             Self::Saving => 0.92,
         }
@@ -105,11 +110,13 @@ pub struct GenerationJob {
 
 #[derive(Clone, Debug)]
 pub enum QuickSearchAction {
-    OpenNote { note_id: String, section_id: Option<String> },
+    OpenNote {
+        note_id: String,
+        section_id: Option<String>,
+    },
     GenerateLecture(RecapLecture),
     OpenRecapBrowser,
     ToggleTheme,
-    OpenImportTranscript,
     OpenSettings,
     SignInRecap,
 }
@@ -345,6 +352,20 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn toggle_completed(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.library.toggle_completed(key);
+        if let Err(err) = self.storage.save_library(&self.library) {
+            self.library.toggle_completed(key);
+            self.push_toast(
+                "Could not save lecture progress",
+                Some(err.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     pub fn set_recap_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.recap_search = query;
         cx.notify();
@@ -498,7 +519,12 @@ impl AppState {
                 Err(msg) => {
                     st.auth = AuthStatus::SignedOut;
                     st.recap_error = Some(msg.clone());
-                    st.push_toast("ReCap sign-in incomplete", Some(msg), ToastKind::Warning, cx);
+                    st.push_toast(
+                        "ReCap sign-in incomplete",
+                        Some(msg),
+                        ToastKind::Warning,
+                        cx,
+                    );
                     cx.notify();
                 }
             });
@@ -630,11 +656,7 @@ impl AppState {
         .detach();
     }
 
-    pub fn generate_notes_for_lecture(
-        &mut self,
-        lecture: RecapLecture,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn generate_notes_for_lecture(&mut self, lecture: RecapLecture, cx: &mut Context<Self>) {
         if self.generation.is_some() {
             self.push_toast(
                 "Generation already in progress",
@@ -647,7 +669,7 @@ impl AppState {
         let Some(session) = self.session.clone() else {
             self.push_toast(
                 "Not signed in",
-                Some("Sign in to Panopto ReCap before downloading transcripts.".into()),
+                Some("Sign in to Panopto ReCap before downloading audio.".into()),
                 ToastKind::Warning,
                 cx,
             );
@@ -661,7 +683,7 @@ impl AppState {
             session_id: Some(lecture.id.clone()),
             title: lecture.title.clone(),
             module_name: lecture.module_name.clone(),
-            stage: GenerationStage::DownloadingTranscript,
+            stage: GenerationStage::PreparingModels,
             cancel_tx: Arc::new(Mutex::new(Some(cancel_tx))),
         });
         cx.notify();
@@ -671,33 +693,61 @@ impl AppState {
         let storage = self.storage.clone();
         let host = session.host.clone();
 
-        // Step 1: download transcript on Tokio
         let session_id = lecture.id.clone();
+        let prompt = transcription::vocabulary(&lecture, &self.library);
+        let (stages, mut updates) = tokio::sync::mpsc::unbounded_channel();
         let transcript_rx = spawn_tokio(async move {
-            let client = PanoptoClient::new(session)?;
-            client.download_transcript(&session_id).await
+            let mut cancel_rx = cancel_rx;
+            let prepare = async {
+                let models = transcription::prepare_models()
+                    .await
+                    .map_err(|e| format!("Model setup failed: {e}"))?;
+                let _ = stages.send(GenerationStage::DownloadingAudio);
+                let client = PanoptoClient::new(session).map_err(|e| e.to_string())?;
+                let audio = client
+                    .download_audio(&session_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let _ = stages.send(GenerationStage::Transcribing);
+                transcription::transcribe(&models, audio.path(), &prompt)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            tokio::select! {
+                _ = &mut cancel_rx => Err("Cancelled".to_owned()),
+                result = prepare => result.map(|text| (text, cancel_rx)),
+            }
         });
 
         cx.spawn(async move |this, cx| {
-            let transcript_res = transcript_rx.await;
-            let transcript = match transcript_res {
-                Ok(Ok(tr)) => tr,
-                Ok(Err(err)) => {
-                    let _ = this.update(cx, |st, cx| {
-                        st.generation = None;
-                        st.push_toast(
-                            "Transcript download failed",
-                            Some(err.to_string()),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    });
-                    return;
-                }
-                Err(_) => {
-                    let _ = this.update(cx, |st, cx| {
-                        st.generation = None;
+            while let Some(stage) = updates.recv().await {
+                let _ = this.update(cx, |st, cx| {
+                    if let Some(job) = st.generation.as_mut().filter(|job| job.job_id == job_id) {
+                        job.stage = stage;
                         cx.notify();
+                    }
+                });
+            }
+            let (transcript, cancel_rx) = match transcript_rx
+                .await
+                .unwrap_or_else(|_| Err("Audio task stopped unexpectedly".into()))
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    let _ = this.update(cx, |st, cx| {
+                        if st
+                            .generation
+                            .as_ref()
+                            .is_some_and(|job| job.job_id == job_id)
+                        {
+                            st.generation = None;
+                            st.push_toast(
+                                "Lecture transcription failed",
+                                Some(err),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        }
                     });
                     return;
                 }
@@ -733,7 +783,7 @@ impl AppState {
                     folder_id: Some(lecture.folder_id.clone()),
                     viewer_url: Some(lecture.viewer_url.clone()),
                 },
-                transcript_text: transcript.plain_text.clone(),
+                transcript_text: transcript.clone(),
             };
 
             let gen_rx = spawn_tokio(async move {
@@ -741,64 +791,82 @@ impl AppState {
             });
 
             let gen_res = gen_rx.await;
-            let _ = this.update(cx, |st, cx| match gen_res {
-                Ok(Ok(note)) => {
-                    if let Some(ref mut job) = st.generation {
-                        job.stage = GenerationStage::Saving;
-                    }
-                    match storage.save_note(&note, Some(&transcript.plain_text)) {
-                        Ok(updated_library) => {
-                            let note_id = note.id.clone();
-                            let module_label = note.module_name.clone();
-                            st.library = updated_library;
-                            st.generation = None;
-                            st.active_note = Some(note);
-                            st.active_note_transcript = Some(transcript.plain_text);
-                            st.active_route = Route::NoteReader(note_id);
-                            st.revealed_answers.clear();
-                            st.push_toast(
-                                "Study notes ready",
-                                Some(format!("Filed under {module_label}")),
-                                ToastKind::Success,
-                                cx,
-                            );
-                        }
-                        Err(e) => {
-                            st.generation = None;
-                            st.push_toast(
-                                "Could not save study notes",
-                                Some(e.to_string()),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        }
-                    }
+            let _ = this.update(cx, |st, cx| {
+                if !st
+                    .generation
+                    .as_ref()
+                    .is_some_and(|job| job.job_id == job_id)
+                {
+                    return;
                 }
-                Ok(Err(err)) => {
-                    st.generation = None;
-                    st.push_toast(
-                        "Note generation failed",
-                        Some(err.to_string()),
-                        ToastKind::Error,
-                        cx,
-                    );
-                }
-                Err(_) => {
-                    st.generation = None;
+                match gen_res {
+                    Ok(Ok(note)) => {
+                        if let Some(ref mut job) = st.generation {
+                            job.stage = GenerationStage::Saving;
+                        }
+                        match storage.save_note(&note, Some(&transcript)) {
+                            Ok(updated_library) => {
+                                let note_id = note.id.clone();
+                                let module_label = note.module_name.clone();
+                                st.library = updated_library;
+                                st.generation = None;
+                                st.active_note = Some(note);
+                                st.active_note_transcript = Some(transcript);
+                                st.active_route = Route::NoteReader(note_id);
+                                st.revealed_answers.clear();
+                                st.push_toast(
+                                    "Study notes ready",
+                                    Some(format!("Filed under {module_label}")),
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            }
+                            Err(e) => {
+                                st.generation = None;
+                                st.push_toast(
+                                    "Could not save study notes",
+                                    Some(e.to_string()),
+                                    ToastKind::Error,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        st.generation = None;
+                        st.push_toast(
+                            "Note generation failed",
+                            Some(err.to_string()),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        st.generation = None;
+                    }
                 }
             });
         })
         .detach();
     }
 
-    pub fn generate_notes_from_local_transcript(
-        &mut self,
-        title: String,
-        raw_module: String,
-        raw_transcript: String,
-        filename: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn regenerate_active_note(&mut self, cx: &mut Context<Self>) {
+        let Some(note) = self.active_note.clone() else {
+            return;
+        };
+        let Some(plain_text) = self
+            .active_note_transcript
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            self.push_toast(
+                "No cached transcript",
+                Some("Re-generate this lecture from the Panopto ReCap browser.".into()),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        };
         if self.generation.is_some() {
             self.push_toast(
                 "Generation already in progress",
@@ -808,31 +876,13 @@ impl AppState {
             );
             return;
         }
-        let parsed = parse_transcript_text(&raw_transcript);
-        if parsed.plain_text.trim().is_empty() {
-            self.push_toast(
-                "Empty transcript",
-                Some("Paste a transcript or SRT/VTT captions first.".into()),
-                ToastKind::Warning,
-                cx,
-            );
-            return;
-        }
-
-        let (module_code, module_name) = normalize_module_name(&raw_module);
-        let clean_title = if title.trim().is_empty() {
-            "Imported Lecture Notes".to_string()
-        } else {
-            title.trim().to_string()
-        };
-
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let job_id = uuid::Uuid::new_v4().to_string();
         self.generation = Some(GenerationJob {
             job_id,
             session_id: None,
-            title: clean_title.clone(),
-            module_name: module_name.clone(),
+            title: note.title.clone(),
+            module_name: note.module_name.clone(),
             stage: GenerationStage::GeneratingNotes,
             cancel_tx: Arc::new(Mutex::new(Some(cancel_tx))),
         });
@@ -842,15 +892,14 @@ impl AppState {
         let agy_bin = self.settings.agy_binary.clone();
         let model = self.settings.agy_model.clone();
         let storage = self.storage.clone();
-        let plain_text = parsed.plain_text.clone();
 
         let req = GenerationRequest {
-            lecture_title: clean_title,
-            module_code,
-            module_name,
-            lecture_date: Some(chrono::Utc::now().format("%Y-%m-%d").to_string()),
-            duration_minutes: None,
-            source: NoteSource::LocalImport { filename },
+            lecture_title: note.title,
+            module_code: note.module_code,
+            module_name: note.module_name,
+            lecture_date: note.lecture_date,
+            duration_minutes: note.duration_minutes,
+            source: note.source,
             transcript_text: plain_text.clone(),
         };
 
@@ -905,28 +954,6 @@ impl AppState {
         .detach();
     }
 
-    pub fn regenerate_active_note(&mut self, cx: &mut Context<Self>) {
-        let Some(note) = self.active_note.clone() else {
-            return;
-        };
-        let Some(transcript) = self.active_note_transcript.clone() else {
-            self.push_toast(
-                "No cached transcript",
-                Some("Re-generate this lecture from the Panopto ReCap browser.".into()),
-                ToastKind::Warning,
-                cx,
-            );
-            return;
-        };
-        self.generate_notes_from_local_transcript(
-            note.title,
-            note.module_name,
-            transcript,
-            "cached-transcript.txt".to_string(),
-            cx,
-        );
-    }
-
     pub fn cancel_generation(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.generation.take() {
             if let Ok(mut guard) = job.cancel_tx.lock() {
@@ -934,12 +961,7 @@ impl AppState {
                     let _ = tx.send(());
                 }
             }
-            self.push_toast(
-                "Cancelled generation",
-                Some(job.title),
-                ToastKind::Info,
-                cx,
-            );
+            self.push_toast("Cancelled generation", Some(job.title), ToastKind::Info, cx);
         }
         cx.notify();
     }
@@ -992,7 +1014,12 @@ impl AppState {
                     }
                 }
                 self.modal = ActiveModal::None;
-                self.push_toast("Module renamed", Some(new_name.to_string()), ToastKind::Success, cx);
+                self.push_toast(
+                    "Module renamed",
+                    Some(new_name.to_string()),
+                    ToastKind::Success,
+                    cx,
+                );
             }
             Err(e) => {
                 self.push_toast(
@@ -1104,11 +1131,6 @@ impl AppState {
                 "Browse Panopto ReCap Lectures",
                 "View and generate notes from your ReCap recordings",
                 QuickSearchAction::OpenRecapBrowser,
-            ),
-            (
-                "Import Local Transcript",
-                "Generate notes from a pasted transcript or .srt/.vtt file",
-                QuickSearchAction::OpenImportTranscript,
             ),
             (
                 "Sign in to Panopto ReCap",

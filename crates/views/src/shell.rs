@@ -6,7 +6,7 @@ use gpui::{
     ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use state::{ActiveModal, AppState, Route, ToastKind};
-use ui::{ActiveTheme as _, Room, Scrollbar, Toast, TextInputState};
+use ui::{ActiveTheme as _, Room, Scrollbar, TextInputState, Toast};
 
 use crate::modals::{ModalInputs, render_active_modal};
 use crate::reader::render_note_reader;
@@ -20,6 +20,8 @@ pub struct LectureRightShell {
     sidebar_scroll: Scrollbar,
     browser_scroll: Scrollbar,
     reader_scroll: Scrollbar,
+    reader_mode: bool,
+    entered_fullscreen: bool,
     recap_search_input: Entity<TextInputState>,
     modal_inputs: ModalInputs,
     last_modal: ActiveModal,
@@ -31,22 +33,14 @@ impl LectureRightShell {
 
         let recap_search_input =
             cx.new(|cx| TextInputState::new("Filter lectures by title or module…", cx));
-        let quick_query =
-            cx.new(|cx| TextInputState::new("Type a note, heading, glossary term, or command…", cx));
+        let quick_query = cx
+            .new(|cx| TextInputState::new("Type a note, heading, glossary term, or command…", cx));
         let cookie_host = cx.new(|cx| {
             TextInputState::new("recap.cloud.panopto.eu", cx)
                 .with_value(settings.panopto_host.clone())
         });
         let cookie_header =
             cx.new(|cx| TextInputState::new(".ASPXAUTH=...; csrfToken=...", cx).secret());
-        let import_title =
-            cx.new(|cx| TextInputState::new("e.g. Week 4 — Dynamic Programming", cx));
-        let import_module =
-            cx.new(|cx| TextInputState::new("e.g. CSC2032 — Algorithm Design", cx));
-        let import_body = cx.new(|cx| {
-            TextInputState::new("Paste SRT, WebVTT, or plain lecture transcript here…", cx)
-                .multiline()
-        });
         let module_input =
             cx.new(|cx| TextInputState::new("e.g. CSC2031 — Security & Paradigms", cx));
         let settings_host = cx.new(|cx| {
@@ -54,8 +48,7 @@ impl LectureRightShell {
                 .with_value(settings.panopto_host.clone())
         });
         let settings_model = cx.new(|cx| {
-            TextInputState::new("gemini-4-hydrogen-high", cx)
-                .with_value(settings.agy_model.clone())
+            TextInputState::new("gemini-4-hydrogen-high", cx).with_value(settings.agy_model.clone())
         });
 
         let root_focus = cx.focus_handle();
@@ -77,14 +70,13 @@ impl LectureRightShell {
             sidebar_scroll: Scrollbar::new(),
             browser_scroll: Scrollbar::new(),
             reader_scroll: Scrollbar::new(),
+            reader_mode: false,
+            entered_fullscreen: false,
             recap_search_input,
             modal_inputs: ModalInputs {
                 quick_query,
                 cookie_host,
                 cookie_header,
-                import_title,
-                import_module,
-                import_body,
                 module_input,
                 settings_host,
                 settings_model,
@@ -103,7 +95,9 @@ impl LectureRightShell {
         let st = state.read(cx);
         match modal {
             ActiveModal::QuickSwitcher => {
-                self.modal_inputs.quick_query.update(cx, |i, cx| i.clear(cx));
+                self.modal_inputs
+                    .quick_query
+                    .update(cx, |i, cx| i.clear(cx));
             }
             ActiveModal::PasteCookie => {
                 let host = st.settings.panopto_host.clone();
@@ -137,10 +131,26 @@ impl LectureRightShell {
                     .update(cx, |i, cx| i.set_value(cur, cx));
             }
             ActiveModal::MoveModule(_) => {
-                self.modal_inputs.module_input.update(cx, |i, cx| i.clear(cx));
+                self.modal_inputs
+                    .module_input
+                    .update(cx, |i, cx| i.clear(cx));
             }
             _ => {}
         }
+    }
+
+    fn toggle_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reader_mode = !self.reader_mode;
+        if self.reader_mode {
+            self.entered_fullscreen = !window.is_fullscreen();
+            if self.entered_fullscreen {
+                window.toggle_fullscreen();
+            }
+        } else if self.entered_fullscreen && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.root_focus.focus(window, cx);
+        cx.notify();
     }
 
     fn handle_global_key_down(
@@ -157,16 +167,23 @@ impl LectureRightShell {
             if has_modal {
                 self.app_state.update(cx, |s, cx| s.close_modal(cx));
                 self.root_focus.focus(window, cx);
+            } else if self.reader_mode {
+                self.toggle_reader(window, cx);
             }
             return;
         }
 
-        if ctrl {
+        if ctrl && !self.reader_mode {
             match ks.key.as_str() {
                 "k" => {
                     self.app_state
                         .update(cx, |s, cx| s.open_modal(ActiveModal::QuickSwitcher, cx));
-                    let handle = self.modal_inputs.quick_query.read(cx).focus_handle().clone();
+                    let handle = self
+                        .modal_inputs
+                        .quick_query
+                        .read(cx)
+                        .focus_handle()
+                        .clone();
                     handle.focus(window, cx);
                 }
                 "b" => {
@@ -186,7 +203,7 @@ impl Render for LectureRightShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let st = self.app_state.read(cx);
-        let sidebar_open = st.sidebar_open;
+        let sidebar_open = st.sidebar_open && !self.reader_mode;
         let sidebar_w = if sidebar_open { st.sidebar_width } else { 0.0 };
         let route = st.active_route.clone();
         let toasts = st.toasts.clone();
@@ -202,10 +219,23 @@ impl Render for LectureRightShell {
                 cx,
             )
             .into_any_element(),
-            Route::NoteReader(_) => {
-                render_note_reader(&self.app_state, &self.reader_scroll, room, cx)
-                    .into_any_element()
-            }
+            Route::NoteReader(_) => render_note_reader(
+                &self.app_state,
+                &self.reader_scroll,
+                room,
+                self.reader_mode,
+                ui::Button::new("toggle-reader")
+                    .small()
+                    .secondary()
+                    .label(if self.reader_mode {
+                        "Exit reader"
+                    } else {
+                        "Reader view"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_reader(window, cx))),
+                cx,
+            )
+            .into_any_element(),
         };
 
         let modal_overlay = render_active_modal(&self.app_state, &self.modal_inputs, cx);
@@ -248,7 +278,9 @@ impl Render for LectureRightShell {
             .text_color(theme.foreground)
             .font_family(theme.font_family)
             .on_key_down(cx.listener(Self::handle_global_key_down))
-            .child(render_title_bar(&self.app_state, cx))
+            .when(!self.reader_mode, |root| {
+                root.child(render_title_bar(&self.app_state, cx))
+            })
             .child(
                 div()
                     .flex_1()

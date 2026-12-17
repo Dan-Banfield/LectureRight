@@ -83,7 +83,8 @@ STRICT QUALITY RULES:
      * `example`: concise worked examples
    - Use `table` for comparisons/trade-offs/complexity summaries and `timeline` for ordered multi-step proofs or procedures.
    - Populate `tldr` (2-4 sharp sentences), `key_takeaways` (3-6 punchy bullets), `glossary` (key terms), and `self_check` (2-5 active-recall exam-style Q&A cards).
-5. OUTPUT STRICT JSON ONLY matching the JSON Schema—no extra prose or markdown fences outside the JSON object.
+5. Correct obvious speech recognition errors using the surrounding explanation and module context. Preserve negations, numbers and technical distinctions. Flag unresolved ambiguity instead of inventing missing facts.
+6. OUTPUT STRICT JSON ONLY matching the JSON Schema—no extra prose or markdown fences outside the JSON object.
 
 LECTURE METADATA:
 - Lecture Title: {title}

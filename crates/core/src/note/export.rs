@@ -18,26 +18,7 @@ pub fn to_markdown(note: &StudyNote) -> String {
     out.push_str(&meta_parts.join(" · "));
     out.push_str("\n\n");
 
-    out.push_str(&format!("> **TL;DR:** {}\n\n", note.tldr));
-
-    if !note.key_takeaways.is_empty() {
-        out.push_str("## Key Takeaways\n\n");
-        for t in &note.key_takeaways {
-            out.push_str(&format!("- {t}\n"));
-        }
-        out.push('\n');
-    }
-
-    for section in &note.sections {
-        out.push_str(&format!("## {}\n\n", section.heading));
-        if let Some(summary) = &section.summary {
-            out.push_str(&format!("*{summary}*\n\n"));
-        }
-        for block in &section.blocks {
-            render_block(block, &mut out);
-            out.push('\n');
-        }
-    }
+    render_summary(note, &mut out);
 
     if !note.glossary.is_empty() {
         out.push_str("## Glossary\n\n");
@@ -55,6 +36,42 @@ pub fn to_markdown(note: &StudyNote) -> String {
     }
 
     out
+}
+
+/// Estimate the main reading column, excluding glossary and recall exercises.
+pub fn reading_minutes(note: &StudyNote) -> usize {
+    const WORDS_PER_MINUTE: usize = 200;
+    let mut summary = String::new();
+    render_summary(note, &mut summary);
+    summary
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count()
+        .div_ceil(WORDS_PER_MINUTE)
+        .max(1)
+}
+
+fn render_summary(note: &StudyNote, out: &mut String) {
+    out.push_str(&format!("> **TL;DR:** {}\n\n", note.tldr));
+
+    if !note.key_takeaways.is_empty() {
+        out.push_str("## Key Takeaways\n\n");
+        for t in &note.key_takeaways {
+            out.push_str(&format!("- {t}\n"));
+        }
+        out.push('\n');
+    }
+
+    for section in &note.sections {
+        out.push_str(&format!("## {}\n\n", section.heading));
+        if let Some(summary) = &section.summary {
+            out.push_str(&format!("*{summary}*\n\n"));
+        }
+        for block in &section.blocks {
+            render_block(block, out);
+            out.push('\n');
+        }
+    }
 }
 
 fn render_block(block: &NoteBlock, out: &mut String) {
@@ -209,6 +226,19 @@ pub fn render_spans(spans: &[InlineSpan]) -> String {
 mod tests {
     use super::*;
     use crate::note::ast::sample_study_note;
+
+    #[test]
+    fn reading_time_rounds_up_and_excludes_reference_material() {
+        let mut note = sample_study_note();
+        note.sections.clear();
+        note.key_takeaways.clear();
+        note.glossary[0].definition = "term ".repeat(500);
+        note.self_check[0].answer = "answer ".repeat(500);
+        note.tldr = "short".into();
+        assert_eq!(reading_minutes(&note), 1);
+        note.tldr = "word ".repeat(201);
+        assert_eq!(reading_minutes(&note), 2);
+    }
 
     #[test]
     fn exports_markdown_with_all_sections() {

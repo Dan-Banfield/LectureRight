@@ -1,4 +1,4 @@
-//! Sonora modal overlays: Ctrl+K Quick Switcher, Paste Session Cookie, Import Local Transcript,
+//! Sonora modal overlays: Ctrl+K Quick Switcher, Paste Session Cookie,
 //! Transcript Viewer, Move/Rename Module, and Settings (Dark/Light OptionCards, typography, rounding,
 //! blur, reduce motion, Panopto host, Hydrogen High model, diagnostics).
 
@@ -18,9 +18,6 @@ pub struct ModalInputs {
     pub quick_query: Entity<TextInputState>,
     pub cookie_host: Entity<TextInputState>,
     pub cookie_header: Entity<TextInputState>,
-    pub import_title: Entity<TextInputState>,
-    pub import_module: Entity<TextInputState>,
-    pub import_body: Entity<TextInputState>,
     pub module_input: Entity<TextInputState>,
     pub settings_host: Entity<TextInputState>,
     pub settings_model: Entity<TextInputState>,
@@ -37,7 +34,6 @@ pub fn render_active_modal(
         ActiveModal::None => None,
         ActiveModal::QuickSwitcher => Some(render_quick_switcher(app_state, inputs, cx)),
         ActiveModal::PasteCookie => Some(render_paste_cookie(app_state, inputs, cx)),
-        ActiveModal::ImportTranscript => Some(render_import_transcript(app_state, inputs, cx)),
         ActiveModal::TranscriptViewer => Some(render_transcript_viewer(app_state, inputs, cx)),
         ActiveModal::MoveModule(note_id) => {
             Some(render_move_module(app_state, inputs, note_id, cx))
@@ -96,9 +92,6 @@ fn render_quick_switcher(
                                 }
                                 QuickSearchAction::OpenRecapBrowser => s.open_recap_browser(cx),
                                 QuickSearchAction::ToggleTheme => s.toggle_theme(cx),
-                                QuickSearchAction::OpenImportTranscript => {
-                                    s.open_modal(ActiveModal::ImportTranscript, cx);
-                                }
                                 QuickSearchAction::OpenSettings => {
                                     s.open_modal(ActiveModal::Settings, cx);
                                 }
@@ -140,7 +133,9 @@ fn render_quick_switcher(
     }
 
     Modal::new("quick-switcher-modal", "Quick Switcher")
-        .detail("Search modules, notes, headings, glossary terms, cached ReCap lectures, and commands")
+        .detail(
+            "Search modules, notes, headings, glossary terms, cached ReCap lectures, and commands",
+        )
         .width(px(580.0))
         .on_dismiss(move |_, cx| st_dismiss.update(cx, |s, cx| s.close_modal(cx)))
         .child(Input::new("qs-input", &inputs.quick_query).icon(Icon::Search))
@@ -148,11 +143,7 @@ fn render_quick_switcher(
         .into_any_element()
 }
 
-fn render_paste_cookie(
-    app_state: &Entity<AppState>,
-    inputs: &ModalInputs,
-    cx: &App,
-) -> AnyElement {
+fn render_paste_cookie(app_state: &Entity<AppState>, inputs: &ModalInputs, cx: &App) -> AnyElement {
     let theme = cx.theme().clone();
     let st_dismiss = app_state.clone();
     let st_cancel = app_state.clone();
@@ -206,99 +197,6 @@ fn render_paste_cookie(
                     let host = host_in.read(cx).value().to_string();
                     let cookie = cookie_in.read(cx).value().to_string();
                     st_connect.update(cx, |s, cx| s.connect_with_cookie(host, cookie, cx));
-                }),
-        )
-        .into_any_element()
-}
-
-fn render_import_transcript(
-    app_state: &Entity<AppState>,
-    inputs: &ModalInputs,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme().clone();
-    let st_dismiss = app_state.clone();
-    let st_cancel = app_state.clone();
-    let st_go = app_state.clone();
-    let title_in = inputs.import_title.clone();
-    let mod_in = inputs.import_module.clone();
-    let body_in = inputs.import_body.clone();
-
-    Modal::new("import-transcript-modal", "Import Local Transcript")
-        .detail("Paste raw lecture captions (.srt, .vtt, or plain text) to distil study notes with Hydrogen High and sort into a module folder.")
-        .width(px(600.0))
-        .on_dismiss(move |_, cx| st_dismiss.update(cx, |s, cx| s.close_modal(cx)))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_step(Text::Small, theme.font_size)
-                                .text_color(theme.muted_foreground)
-                                .child("Lecture Title"),
-                        )
-                        .child(Input::new("imp-title", &inputs.import_title)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_step(Text::Small, theme.font_size)
-                                .text_color(theme.muted_foreground)
-                                .child("Module (e.g. CSC2031 — Security)"),
-                        )
-                        .child(Input::new("imp-module", &inputs.import_module)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .text_step(Text::Small, theme.font_size)
-                        .text_color(theme.muted_foreground)
-                        .child("Transcript / SRT / WebVTT (Ctrl+V to paste)"),
-                )
-                .child(Input::new("imp-body", &inputs.import_body).max_h(px(220.0))),
-        )
-        .action(
-            Button::new("imp-cancel")
-                .ghost()
-                .label("Cancel")
-                .on_click(move |_, _, cx| st_cancel.update(cx, |s, cx| s.close_modal(cx))),
-        )
-        .action(
-            Button::new("imp-generate")
-                .primary()
-                .icon(Icon::Sparkles)
-                .label("Generate Notes")
-                .on_click(move |_, _, cx| {
-                    let title = title_in.read(cx).value().to_string();
-                    let module = mod_in.read(cx).value().to_string();
-                    let body = body_in.read(cx).value().to_string();
-                    st_go.update(cx, |s, cx| {
-                        s.generate_notes_from_local_transcript(
-                            title,
-                            module,
-                            body,
-                            "pasted-transcript.txt".to_string(),
-                            cx,
-                        );
-                    });
                 }),
         )
         .into_any_element()
@@ -382,25 +280,20 @@ fn render_move_module(
         .width(px(480.0))
         .on_dismiss(move |_, cx| st_dismiss.update(cx, |s, cx| s.close_modal(cx)))
         .child(Input::new("move-mod-input", &inputs.module_input))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.0))
-                .children(existing_modules.into_iter().map(|m| {
-                    let st_pick = app_state.clone();
-                    let nid = note_id.clone();
-                    let name = m.name.clone();
-                    Button::new(SharedString::from(format!("pick-mod-{}", m.id)))
-                        .secondary()
-                        .small()
-                        .label(m.name)
-                        .on_click(move |_, _, cx| {
-                            st_pick.update(cx, |s, cx| s.move_note_to_module(&nid, &name, cx));
-                        })
-                })),
-        )
+        .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
+            existing_modules.into_iter().map(|m| {
+                let st_pick = app_state.clone();
+                let nid = note_id.clone();
+                let name = m.name.clone();
+                Button::new(SharedString::from(format!("pick-mod-{}", m.id)))
+                    .secondary()
+                    .small()
+                    .label(m.name)
+                    .on_click(move |_, _, cx| {
+                        st_pick.update(cx, |s, cx| s.move_note_to_module(&nid, &name, cx));
+                    })
+            }),
+        ))
         .action(
             Button::new("move-cancel")
                 .ghost()
