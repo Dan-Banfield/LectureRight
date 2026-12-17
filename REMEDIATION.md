@@ -1,6 +1,6 @@
 # LectureRight — Verified remediation plan
 
-**Reviewed revision:** `8180b64` · **Source audit:** [AUDIT.md](AUDIT.md) · **Status:** Batch 0 baseline recorded; production fixes pending
+**Reviewed revision:** `8180b64` · **Source audit:** [AUDIT.md](AUDIT.md) · **Status:** Batch 0 complete at `714da99` · Batch 1 next
 
 ## Decision
 
@@ -93,6 +93,8 @@ Start with **0 → 1**. Batch 4 can start after 0 in parallel with storage work.
 **Planning allowance:** 18–36.5 engineer-days, roughly four to eight engineer-weeks for one engineer. Estimates exclude substantial optional performance changes and depend on live integration results.
 
 ## Batch 0 — Establish the regression baseline
+
+**Review checkpoint.** The locked offline workspace suite passed all 38 default tests with eight ignored. Running the four storage regressions separately reproduced all four expected failures. The six screenshots match the documented dimensions. Batch 1 should enable each regression in the default suite as its fix lands.
 
 Use disposable library fixtures, small failure-injection helpers, deterministic fake processes and sanitised responses. Capture the current reader, ReCap browser, settings and themes as visual references. Keep formatting-only changes separate from functional work.
 
