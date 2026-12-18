@@ -15,7 +15,9 @@ use lectureright_core::note::{
     TimelineStep, render_inline_math,
 };
 use state::AppState;
-use ui::{ActiveTheme as _, Badge, Icon, READING_LEADING, SonoraTextExt as _, Text, Theme};
+use ui::{
+    ActiveTheme as _, Badge, Icon, LEADING, READING_LEADING, SonoraTextExt as _, Text, Theme,
+};
 
 use crate::reader::code::render_code_block;
 use crate::reader::diagram::render_diagram_block;
@@ -357,6 +359,9 @@ fn render_callout(
         CalloutKind::Definition => (theme.foreground, Icon::Bookmark),
         CalloutKind::Example => (theme.muted_foreground, Icon::Sparkles),
     };
+    let icon_size = px(18.0);
+    let title_size = Text::Label.size(theme.font_size);
+    let header_line_height = (title_size * LEADING).round().max(icon_size);
 
     div()
         .w_full()
@@ -385,8 +390,9 @@ fn render_callout(
                         .gap(px(7.0))
                         .child(
                             div()
-                                .w(px(18.0))
-                                .h(px(18.0))
+                                .w(icon_size)
+                                .h(icon_size)
+                                .mt((header_line_height - icon_size) * 0.5)
                                 .flex_none()
                                 .rounded(px(999.0))
                                 .bg(accent.opacity(0.18))
@@ -402,6 +408,7 @@ fn render_callout(
                             div()
                                 .flex_none()
                                 .text_step(Text::Tiny, theme.font_size)
+                                .line_height(header_line_height)
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(accent)
                                 .child(kind.badge_label()),
@@ -412,6 +419,7 @@ fn render_callout(
                                 .min_w_0()
                                 .whitespace_normal()
                                 .text_step(Text::Label, theme.font_size)
+                                .line_height(header_line_height)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .child(title.to_string()),
