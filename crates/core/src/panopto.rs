@@ -36,7 +36,8 @@ pub struct PanoptoSession {
 
 impl PanoptoSession {
     pub fn from_cookie_header(host: impl Into<String>, raw_cookie: impl Into<String>) -> Self {
-        let host = sanitize_host(&host.into());
+        let host = host.into();
+        let host = canonical_host(&host).unwrap_or(host);
         let cleaned = raw_cookie
             .into()
             .trim()
@@ -140,13 +141,45 @@ pub enum PanoptoError {
     Parse(String),
 }
 
+fn check_session_status(status: reqwest::StatusCode) -> Result<(), PanoptoError> {
+    if status.is_redirection() || matches!(status.as_u16(), 401 | 403) {
+        return Err(PanoptoError::SessionExpired);
+    }
+    if !status.is_success() {
+        return Err(PanoptoError::Network(format!(
+            "GetSessions returned HTTP {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn session_response(body: &str) -> Result<Value, PanoptoError> {
+    if body.trim_start().starts_with('<') {
+        let html = body.to_ascii_lowercase();
+        // An HTML proxy error on a successful HTTP status is not proof of expiry.
+        if html.contains("/auth/login") || html.contains("sign in") || html.contains("signin") {
+            return Err(PanoptoError::SessionExpired);
+        }
+    }
+    serde_json::from_str(body).map_err(|_| PanoptoError::Parse("Invalid GetSessions JSON".into()))
+}
+
 pub struct PanoptoClient {
     http: reqwest::Client,
     session: PanoptoSession,
 }
 
 impl PanoptoClient {
-    pub fn new(session: PanoptoSession) -> Result<Self, PanoptoError> {
+    pub fn new(mut session: PanoptoSession) -> Result<Self, PanoptoError> {
+        session.host =
+            canonical_host(&session.host).map_err(|msg| PanoptoError::Parse(msg.into()))?;
+        if !session.cookie_header.split(';').any(|part| {
+            part.trim().split_once('=').is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case(".ASPXAUTH") && !value.trim().is_empty()
+            })
+        }) {
+            return Err(PanoptoError::SessionExpired);
+        }
         let http = reqwest::Client::builder()
             .redirect(Policy::none())
             .timeout(Duration::from_secs(30))
@@ -174,10 +207,10 @@ impl PanoptoClient {
             ACCEPT,
             HeaderValue::from_static("application/json, text/plain, */*"),
         );
-        if let Some(csrf) = self.session.csrf_token() {
-            if let Ok(val) = HeaderValue::from_str(&csrf) {
-                headers.insert("X-CSRF-Token", val);
-            }
+        if let Some(csrf) = self.session.csrf_token()
+            && let Ok(val) = HeaderValue::from_str(&csrf)
+        {
+            headers.insert("X-CSRF-Token", val);
         }
         Ok(headers)
     }
@@ -231,31 +264,13 @@ impl PanoptoClient {
             .await
             .map_err(|e| PanoptoError::Network(e.to_string()))?;
 
-        if resp.status().is_redirection()
-            || resp.status().as_u16() == 401
-            || resp.status().as_u16() == 403
-        {
-            return Err(PanoptoError::SessionExpired);
-        }
-        if !resp.status().is_success() {
-            return Err(PanoptoError::Network(format!(
-                "GetSessions returned HTTP {}",
-                resp.status()
-            )));
-        }
-
+        check_session_status(resp.status())?;
         let body = resp
             .text()
             .await
             .map_err(|e| PanoptoError::Network(e.to_string()))?;
 
-        if body.trim_start().starts_with("<!DOCTYPE") || body.trim_start().starts_with("<html") {
-            return Err(PanoptoError::SessionExpired);
-        }
-
-        let parsed: Value =
-            serde_json::from_str(&body).map_err(|e| PanoptoError::Parse(e.to_string()))?;
-
+        let parsed = session_response(&body)?;
         let results = parsed
             .pointer("/d/Results")
             .and_then(Value::as_array)
@@ -321,7 +336,9 @@ impl PanoptoClient {
         }
 
         // Supplement with GetFoldersWithPermissions (best-effort; ignore if restricted).
-        if let Ok(extra_folders) = self.fetch_folders_best_effort().await {
+        if page == 0
+            && let Ok(extra_folders) = self.fetch_folders_best_effort().await
+        {
             for f in extra_folders {
                 folders_map.entry(f.id.clone()).or_insert(f);
             }
@@ -401,7 +418,7 @@ impl PanoptoClient {
             .await
             .map_err(|e| PanoptoError::Network(e.to_string()))?;
 
-        if resp.status().is_redirection() || resp.status().as_u16() == 401 {
+        if resp.status().is_redirection() || matches!(resp.status().as_u16(), 401 | 403) {
             return Err(PanoptoError::SessionExpired);
         }
         let info: Value = resp
@@ -421,6 +438,12 @@ impl PanoptoClient {
         &self,
         session_id: &str,
     ) -> anyhow::Result<tempfile::NamedTempFile> {
+        tokio::time::timeout(Duration::from_secs(3600), self.download_streams(session_id))
+            .await
+            .map_err(|_| anyhow::anyhow!("Audio download timed out"))?
+    }
+
+    async fn download_streams(&self, session_id: &str) -> anyhow::Result<tempfile::NamedTempFile> {
         let delivery = self.delivery(session_id).await?;
         let streams = audio_sources(&delivery);
         anyhow::ensure!(
@@ -436,11 +459,10 @@ impl PanoptoClient {
     }
 
     /// Build a cookie-redacted diagnostic report safe to copy or share when debugging a tenant.
-    pub async fn diagnostic_report(&self) -> String {
+    pub async fn diagnostic_report(&self) -> Result<String, PanoptoError> {
         let mut lines = vec![
             format!("Panopto Host: {}", self.session.host),
             format!("Captured At: {}", self.session.captured_at),
-            format!("Cookie Names: {}", self.session.cookie_names().join(", ")),
             format!(
                 "Has .ASPXAUTH: {}",
                 self.session
@@ -459,11 +481,12 @@ impl PanoptoClient {
                     folders.len()
                 ));
             }
+            Err(PanoptoError::SessionExpired) => return Err(PanoptoError::SessionExpired),
             Err(e) => {
                 lines.push(format!("GetSessions Probe: ERROR — {e}"));
             }
         }
-        lines.join("\n")
+        Ok(lines.join("\n"))
     }
 }
 
@@ -509,68 +532,42 @@ fn audio_sources(delivery: &Value) -> Vec<String> {
 
 async fn decode_audio(url: &str) -> anyhow::Result<Option<tempfile::NamedTempFile>> {
     use anyhow::Context;
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
+
     let audio = tempfile::Builder::new().suffix(".wav").tempfile()?;
     // A one-entry playlist keeps signed media URLs out of process listings and logs.
-    let mut child = tokio::process::Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-xerror",
-            "-protocol_whitelist",
-            "pipe,https,tls,tcp,crypto",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            "pipe:0",
-            "-map",
-            "0:a:0",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-f",
-            "wav",
-            "-y",
-        ])
-        .arg(audio.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Could not start FFmpeg. Install ffmpeg to decode ReCap audio.")?;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            format!("ffconcat version 1.0\nfile '{url}'\noption rw_timeout 30000000\n").as_bytes(),
-        )
-        .await?;
-    let status = tokio::time::timeout(Duration::from_secs(3600), child.wait())
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-xerror",
+        "-protocol_whitelist",
+        "pipe,https,tls,tcp,crypto",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:a:0",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "wav",
+        "-y",
+    ])
+    .arg(audio.path());
+    let input = format!("ffconcat version 1.0\nfile '{url}'\noption rw_timeout 30000000\n");
+    let (status, _) = crate::process::run(&mut cmd, input.as_bytes(), false)
         .await
-        .context("ReCap audio download timed out")??;
+        .context("Could not run FFmpeg. Install ffmpeg to decode ReCap audio.")?;
     Ok((status.success() && audio.as_file().metadata()?.len() > 32000).then_some(audio))
 }
 
-pub fn sanitize_host(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    let host = trimmed.split('/').next().unwrap_or(DEFAULT_PANOPTO_HOST);
-    if host.is_empty() {
-        DEFAULT_PANOPTO_HOST.to_string()
-    } else {
-        host.to_string()
-    }
-}
+pub use crate::origin::canonical_host;
 
 /// Extract university module codes (e.g. `CSC2031`, `MAS1605`, `EEE2004`) from messy Panopto
 /// folder titles like `"2025-26 CSC2031 - Security and Programming Paradigms (Semester 1)"`.
@@ -795,6 +792,45 @@ fn parse_panopto_date(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_distinguishes_expiry_from_an_outage() {
+        use reqwest::StatusCode;
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::FOUND,
+        ] {
+            assert!(matches!(
+                check_session_status(status),
+                Err(PanoptoError::SessionExpired)
+            ));
+        }
+        assert!(matches!(
+            check_session_status(StatusCode::SERVICE_UNAVAILABLE),
+            Err(PanoptoError::Network(_))
+        ));
+        assert!(matches!(
+            session_response("<html>Sign in</html>"),
+            Err(PanoptoError::SessionExpired)
+        ));
+        assert!(matches!(
+            session_response("<html>Bad gateway</html>"),
+            Err(PanoptoError::Parse(_))
+        ));
+        assert!(
+            session_response(r#"{"d":{"Results":[]}}"#).unwrap()["d"]["Results"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        for cookie in ["x=private", ".ASPXAUTH="] {
+            assert!(matches!(
+                PanoptoClient::new(PanoptoSession::from_cookie_header("tenant.test", cookie)),
+                Err(PanoptoError::SessionExpired)
+            ));
+        }
+    }
 
     #[test]
     fn strips_search_highlights_before_prompting() {

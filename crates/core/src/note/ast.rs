@@ -7,6 +7,8 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub struct StudyNote {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial_coverage: bool,
     #[serde(default)]
     pub id: String,
     pub title: String,
@@ -328,72 +330,79 @@ pub fn study_note_json_schema() -> Value {
         "additionalProperties": false
     });
 
-    let block_schema = json!({
-        "type": "object",
-        "required": ["type"],
-        "if": { "properties": { "type": { "const": "diagram" } } },
-        "then": {
-            "required": ["kind", "nodes"],
-            "properties": {
-                "kind": { "enum": ["flowchart", "architecture", "concept_map", "state_machine"] }
-            }
+    let fields = json!({
+        "level": { "type": "integer", "minimum": 2, "maximum": 3 },
+        "id": { "type": "string" },
+        "text": { "type": "string" },
+        "spans": { "type": "array", "items": inline_span_schema },
+        "ordered": { "type": "boolean" },
+        "items": { "type": "array", "items": list_item_schema },
+        "kind": { "type": "string" },
+        "title": { "type": ["string", "null"] },
+        "body": { "type": "array", "items": inline_span_schema },
+        "bullets": {
+            "type": "array",
+            "items": { "type": "array", "items": inline_span_schema }
         },
-        "properties": {
-            "type": {
-                "type": "string",
-                "enum": [
-                    "heading",
-                    "paragraph",
-                    "bullet_list",
-                    "callout",
-                    "code_block",
-                    "math_block",
-                    "diagram",
-                    "table",
-                    "timeline"
-                ]
-            },
-            "level": { "type": "integer", "minimum": 2, "maximum": 3 },
-            "id": { "type": "string" },
-            "text": { "type": "string" },
-            "spans": { "type": "array", "items": inline_span_schema },
-            "ordered": { "type": "boolean" },
-            "items": { "type": "array", "items": list_item_schema },
-            "kind": { "type": "string" },
-            "title": { "type": ["string", "null"] },
-            "body": { "type": "array", "items": inline_span_schema },
-            "bullets": {
-                "type": "array",
-                "items": { "type": "array", "items": inline_span_schema }
-            },
-            "language": { "type": "string" },
-            "caption": { "type": ["string", "null"] },
-            "code": { "type": "string" },
-            "latex": { "type": "string" },
-            "label": { "type": ["string", "null"] },
-            "explanation": { "type": ["string", "null"] },
-            "direction": { "type": "string", "enum": ["top_down", "left_right"] },
-            "nodes": { "type": "array", "items": diagram_node_schema },
-            "edges": { "type": "array", "items": diagram_edge_schema },
-            "headers": { "type": "array", "items": { "type": "string" } },
-            "rows": {
-                "type": "array",
-                "items": { "type": "array", "items": { "type": "string" } }
-            },
-            "steps": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["title", "detail"],
-                    "properties": {
-                        "title": { "type": "string" },
-                        "detail": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }
+        "language": { "type": "string" },
+        "caption": { "type": ["string", "null"] },
+        "code": { "type": "string" },
+        "latex": { "type": "string" },
+        "label": { "type": ["string", "null"] },
+        "explanation": { "type": ["string", "null"] },
+        "direction": { "type": "string", "enum": ["top_down", "left_right"] },
+        "nodes": { "type": "array", "minItems":1,"items": diagram_node_schema },
+        "edges": { "type": "array", "items": diagram_edge_schema },
+        "headers": { "type": "array", "items": { "type": "string" } },
+        "rows": {
+            "type": "array",
+            "items": { "type": "array", "items": { "type": "string" } }
+        },
+        "steps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["title", "detail"],
+                "properties": {
+                    "title": { "type": "string" },
+                    "detail": { "type": "string" }
+                },
+                "additionalProperties": false
             }
         }
     });
+    // Keep variant requirements separate from the backwards-compatible saved-note reader.
+    let variant = |kind: &str, required: &[&str], optional: &[&str]| {
+        let mut properties = json!({"type":{"type":"string","enum":[kind]}});
+        for &key in required.iter().chain(optional) {
+            properties[key] = fields[key].clone();
+        }
+        match kind {
+            "callout" => {
+                properties["kind"] = json!({"type":"string","enum":["info","you_should_know","exam_tip","warning","definition","example"]});
+                properties["title"] = json!({"type":"string"});
+            }
+            "diagram" => {
+                properties["kind"] = json!({"type":"string","enum":["flowchart","architecture","concept_map","state_machine"]})
+            }
+            _ => {}
+        }
+        let required: Vec<_> = std::iter::once("type")
+            .chain(required.iter().copied())
+            .collect();
+        json!({"type":"object","required":required,"properties":properties,"additionalProperties":false})
+    };
+    let block_schema = json!({"anyOf":[
+        variant("heading",&["level","text"],&["id"]),
+        variant("paragraph",&["spans"],&[]),
+        variant("bullet_list",&["items"],&["ordered"]),
+        variant("callout",&["kind","title"],&["body","bullets"]),
+        variant("code_block",&["language","code"],&["caption"]),
+        variant("math_block",&["latex"],&["label","explanation"]),
+        variant("diagram",&["kind","nodes"],&["title","caption","direction","edges"]),
+        variant("table",&["headers","rows"],&["caption"]),
+        variant("timeline",&["steps"],&["title"])
+    ]});
 
     json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -455,7 +464,7 @@ pub fn study_note_json_schema() -> Value {
 /// Built-in sample lecture note so users can inspect every custom rendered element immediately.
 pub fn sample_study_note() -> StudyNote {
     StudyNote {
-        schema_version: CURRENT_SCHEMA_VERSION,
+        schema_version: CURRENT_SCHEMA_VERSION,partial_coverage:false,
         id: "sample-csc2032-dijkstra".to_string(),
         title: "Shortest Paths, Dijkstra's Algorithm & Priority Queues".to_string(),
         module_code: Some("CSC2032".to_string()),
@@ -467,7 +476,7 @@ pub fn sample_study_note() -> StudyNote {
         model: "gemini-4-hydrogen-high".to_string(),
         tldr: "Dijkstra's algorithm solves single-source shortest paths on graphs with non-negative edge weights by greedily settling the closest unsettled vertex via a min-priority queue. With a binary heap it runs in O((V + E) log V), while negative weights break the greedy invariant and require Bellman-Ford.".to_string(),
         key_takeaways: vec![
-            "Greedy invariant: once a vertex u is popped with minimum tentative distance, d[u] equals the true shortest path δ(s, u) provided all weights w(u, v) ≥ 0.".relax_str(),
+            "Greedy invariant: once a vertex u is popped with minimum tentative distance, d[u] equals the true shortest path δ(s, u) provided all weights w(u, v) ≥ 0.".to_string(),
             "Binary heap complexity is O((V + E) log V); Fibonacci heap improves decrease-key to amortized O(1) giving O(E + V log V).".to_string(),
             "Edge relaxation updates d[v] = min(d[v], d[u] + w(u, v)) and records predecessor π[v] = u to reconstruct paths.".to_string(),
             "Never apply Dijkstra to graphs with negative edge weights—use Bellman-Ford (O(VE)) or Johnson's reweighting instead.".to_string(),
@@ -715,16 +724,6 @@ pub fn dijkstra(adj: &[Vec<(usize, u64)>], start: usize) -> Vec<u64> {
                 answer: "The heap can hold up to O(E) entries, so each push/pop takes O(log E). Since E ≤ V², log E ≤ 2 log V = O(log V), keeping total time O((V + E) log V).".into(),
             },
         ],
-    }
-}
-
-trait StrExt {
-    fn relax_str(self) -> String;
-}
-
-impl StrExt for &str {
-    fn relax_str(self) -> String {
-        self.to_string()
     }
 }
 

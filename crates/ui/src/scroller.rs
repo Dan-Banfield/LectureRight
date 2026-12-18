@@ -392,13 +392,14 @@ impl Scrollbar {
         }
 
         // Unphased precision touchpads (common on Linux): release after 120ms idle.
-        if st.dragging && !st.phased {
-            if let Some(last) = st.last_event {
-                if last.elapsed() >= Duration::from_millis(IDLE_RELEASE_MS) {
-                    st.release(1800.0, 0.25);
-                } else {
-                    window.request_animation_frame();
-                }
+        if st.dragging
+            && !st.phased
+            && let Some(last) = st.last_event
+        {
+            if last.elapsed() >= Duration::from_millis(IDLE_RELEASE_MS) {
+                st.release(1800.0, 0.25);
+            } else {
+                window.request_animation_frame();
             }
         }
 

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# After cargo fetch --locked. All default tests run without personal credentials.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bash -n scripts/install-whisper
+cargo fmt --all -- --check
+cargo build --workspace --locked --offline
+cargo check --workspace --all-targets --locked --offline
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline
+cargo run --quiet --locked --offline -p lectureright-core --example schema | python3 scripts/check-schema.py

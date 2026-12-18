@@ -1,5 +1,7 @@
 //! Syntax-highlighted code block renderer powered by `syntect`, mapped cleanly to Sonora Dark/Light.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -23,17 +25,60 @@ fn theme_set() -> &'static ThemeSet {
     TS.get_or_init(ThemeSet::load_defaults)
 }
 
-pub fn render_code_block(
-    block_id: &str,
-    language: &str,
-    caption: Option<&str>,
-    code: &str,
-    app_state: &Entity<AppState>,
-    cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme().clone();
-    let is_dark = theme.mode.is_dark();
+type Spans = Vec<(Range<usize>, HighlightStyle)>;
+const CACHE_BYTES: usize = 4 * 1024 * 1024;
+struct Highlighted {
+    language: String,
+    code: String,
+    dark: bool,
+    spans: Spans,
+}
 
+impl Highlighted {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.language.capacity()
+            + self.code.capacity()
+            + self.spans.capacity() * std::mem::size_of::<(Range<usize>, HighlightStyle)>()
+    }
+}
+
+thread_local! {
+    // Only token ranges and syntax theme colors. Layout, font and viewport
+    // are applied to fresh StyledText on every render.
+    static HIGHLIGHTS: RefCell<VecDeque<Highlighted>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn highlighted(language: &str, code: &str, is_dark: bool) -> Spans {
+    HIGHLIGHTS.with_borrow_mut(|cache| {
+        if let Some(hit) = cache
+            .iter()
+            .find(|h| h.dark == is_dark && h.language == language && h.code == code)
+        {
+            return hit.spans.clone();
+        }
+        let spans = highlight(language, code, is_dark);
+        let entry = Highlighted {
+            language: language.into(),
+            code: code.into(),
+            dark: is_dark,
+            spans,
+        };
+        let size = entry.bytes();
+        if size > CACHE_BYTES {
+            return entry.spans;
+        }
+        let mut total = size + cache.iter().map(Highlighted::bytes).sum::<usize>();
+        while total > CACHE_BYTES || cache.len() >= 64 {
+            total -= cache.pop_front().unwrap().bytes();
+        }
+        let spans = entry.spans.clone();
+        cache.push_back(entry);
+        spans
+    })
+}
+
+fn highlight(language: &str, code: &str, is_dark: bool) -> Spans {
     let ss = syntax_set();
     let ts = theme_set();
     let syn_theme = if is_dark {
@@ -47,24 +92,39 @@ pub fn render_code_block(
         .unwrap_or_else(|| ss.find_syntax_plain_text());
 
     let mut highlighter = HighlightLines::new(syntax, syn_theme);
-    let mut full_text = String::with_capacity(code.len());
+    let mut offset = 0;
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
 
     for line in code.split_inclusive('\n') {
         if let Ok(ranges) = highlighter.highlight_line(line, ss) {
             for (style, text) in ranges {
-                let start = full_text.len();
-                full_text.push_str(text);
-                let end = full_text.len();
+                let start = offset;
+                offset += text.len();
+                let end = offset;
                 if end > start {
                     highlights.push((start..end, syntect_to_gpui(style)));
                 }
             }
         } else {
-            full_text.push_str(line);
+            offset += line.len();
         }
     }
 
+    highlights
+}
+
+pub fn render_code_block(
+    block_id: &str,
+    language: &str,
+    caption: Option<&str>,
+    code: &str,
+    app_state: &Entity<AppState>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let is_dark = theme.mode.is_dark();
+
+    let highlights = highlighted(language, code, is_dark);
     let code_to_copy = code.to_string();
     let state_for_copy = app_state.clone();
     let copy_id = SharedString::from(format!("copy-code-{block_id}"));
@@ -136,7 +196,7 @@ pub fn render_code_block(
                 .text_size(px((theme.font_size * 0.90).round()))
                 .line_height(relative(1.5))
                 .text_color(theme.foreground)
-                .child(StyledText::new(full_text).with_highlights(highlights)),
+                .child(StyledText::new(code.to_owned()).with_highlights(highlights)),
         )
 }
 
@@ -161,4 +221,26 @@ fn syntect_to_gpui(style: SynStyle) -> HighlightStyle {
         out.font_style = Some(gpui::FontStyle::Italic);
     }
     out
+}
+
+#[test]
+fn syntax_cache_keys_include_content_language_and_theme() {
+    HIGHLIGHTS.with_borrow_mut(|cache| cache.clear());
+    for (language, text, dark) in [
+        ("rust", "let n=1;", true),
+        ("rust", "let n=1;", true),
+        ("rust", "let n=2;", true),
+        ("rust", "let n=2;", false),
+        ("text", "let n=2;", false),
+    ] {
+        let _ = highlighted(language, text, dark);
+    }
+    HIGHLIGHTS.with_borrow(|cache| assert_eq!(cache.len(), 4));
+    for i in 0..70 {
+        let _ = highlighted("text", &i.to_string(), false);
+    }
+    HIGHLIGHTS.with_borrow(|cache| {
+        assert_eq!(cache.len(), 64);
+        assert!(cache.iter().map(Highlighted::bytes).sum::<usize>() <= CACHE_BYTES);
+    });
 }

@@ -1,14 +1,16 @@
+mod auth;
+mod generation;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+
 use std::time::Duration;
 
 use gpui::Context;
-use lectureright_core::generator::{GenerationRequest, generate_study_note};
+use lectureright_core::generator::{GenerationRequest, generate_with_agent};
 use lectureright_core::note::{NoteSource, StudyNote};
 use lectureright_core::panopto::{
-    PanoptoClient, PanoptoSession, RecapFolder, RecapLecture, normalize_module_name, sanitize_host,
+    PanoptoClient, PanoptoSession, RecapFolder, RecapLecture, canonical_host, normalize_module_name,
 };
 use lectureright_core::storage::{
     AppSettings, LibraryIndex, Storage, StoredRounding, StoredThemeMode,
@@ -61,6 +63,9 @@ pub struct ToastItem {
 pub enum ActiveModal {
     None,
     PasteCookie,
+    ConfirmHost(String),
+    Delete(String),
+    Folders,
     QuickSwitcher,
     TranscriptViewer,
     MoveModule(String),
@@ -83,7 +88,7 @@ impl GenerationStage {
             Self::PreparingModels => "Preparing Whisper models…",
             Self::DownloadingAudio => "Downloading lecture audio…",
             Self::Transcribing => "Transcribing locally with Small.en…",
-            Self::GeneratingNotes => "Distilling with Hydrogen High…",
+            Self::GeneratingNotes => "Generating study notes…",
             Self::Saving => "Filing into module folder…",
         }
     }
@@ -105,7 +110,8 @@ pub struct GenerationJob {
     pub title: String,
     pub module_name: String,
     pub stage: GenerationStage,
-    cancel_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    account: Option<u64>,
+    cancel_tx: oneshot::Sender<()>,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +163,13 @@ pub fn theme_from_settings(settings: &AppSettings) -> Theme {
 /// Central GPUI `Entity` owning LectureRight's application state and async workflows.
 pub struct AppState {
     pub storage: Storage,
+    pub account_epoch: u64,
+    diagnostic_epoch: u64,
+    pub reader_epoch: u64,
+    library_epoch: u64,
+    renaming: bool,
+    pending_login: Option<auth::Login>,
+    pub next_page: Option<u32>,
     pub settings: AppSettings,
     pub auth: AuthStatus,
     pub session: Option<PanoptoSession>,
@@ -186,17 +199,10 @@ pub struct AppState {
 impl AppState {
     pub fn new(storage: Storage) -> Self {
         let settings = storage.load_settings();
-        let session = storage.load_session();
+
         let (library, library_error) = match storage.ensure_sample_note_if_empty() {
             Ok(index) => (index, None),
             Err(err) => (LibraryIndex::default(), Some(err.to_string())),
-        };
-
-        let auth = match &session {
-            Some(s) => AuthStatus::SignedIn {
-                host: s.host.clone(),
-            },
-            None => AuthStatus::SignedOut,
         };
 
         let (active_route, active_note, active_note_transcript) =
@@ -213,8 +219,15 @@ impl AppState {
         Self {
             storage,
             settings,
-            auth,
-            session,
+            auth: AuthStatus::SignedOut,
+            session: None,
+            account_epoch: 0,
+            diagnostic_epoch: 0,
+            reader_epoch: 0,
+            library_epoch: 0,
+            renaming: false,
+            pending_login: None,
+            next_page: None,
             recap_lectures: Vec::new(),
             recap_folders: Vec::new(),
             recap_loading: false,
@@ -261,9 +274,7 @@ impl AppState {
         }
         self.show_storage_warning(cx);
         cx.set_reduce_motion(self.settings.reduce_motion);
-        if self.session.is_some() {
-            self.refresh_recap(cx);
-        }
+        self.retry_saved_session(cx);
     }
 
     pub fn push_toast(
@@ -309,6 +320,7 @@ impl AppState {
     }
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.pending_login = None;
         self.modal = ActiveModal::None;
         cx.notify();
     }
@@ -342,13 +354,23 @@ impl AppState {
     }
 
     pub fn open_note(&mut self, note_id: &str, cx: &mut Context<Self>) {
+        self.open_note_at_section(note_id, None, cx);
+    }
+    pub fn open_note_at_section(
+        &mut self,
+        note_id: &str,
+        section_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section_target = None;
         match self.storage.load_note_with_transcript(note_id) {
             Ok((note, transcript)) => {
                 self.active_note_transcript = transcript;
                 self.active_note = Some(note);
                 self.active_route = Route::NoteReader(note_id.to_string());
                 self.revealed_answers.clear();
-                self.active_section_target = None;
+                self.reader_epoch += 1;
+                self.active_section_target = section_id;
                 cx.notify();
             }
             Err(e) => {
@@ -362,22 +384,16 @@ impl AppState {
         }
     }
 
-    pub fn open_note_at_section(
-        &mut self,
-        note_id: &str,
-        section_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_note(note_id, cx);
-        self.active_section_target = section_id;
-        cx.notify();
+    fn install_index(&mut self, index: LibraryIndex, cx: &mut Context<Self>) {
+        self.library_epoch += 1;
+        self.library = index;
+        self.show_storage_warning(cx);
     }
 
     pub fn set_completed(&mut self, key: &str, completed: bool, cx: &mut Context<Self>) {
         match self.storage.set_completed(key, completed) {
             Ok(index) => {
-                self.library = index;
-                self.show_storage_warning(cx);
+                self.install_index(index, cx);
             }
             Err(err) => self.push_toast(
                 "Could not save lecture progress",
@@ -410,10 +426,10 @@ impl AppState {
             .recap_lectures
             .iter()
             .filter(|l| {
-                if let Some(ref fid) = self.recap_folder_filter {
-                    if &l.folder_id != fid {
-                        return false;
-                    }
+                if let Some(ref fid) = self.recap_folder_filter
+                    && &l.folder_id != fid
+                {
+                    return false;
                 }
                 if !q.is_empty() {
                     let hay = format!(
@@ -436,558 +452,50 @@ impl AppState {
                 list.sort_by(|a, b| b.start_time.cmp(&a.start_time));
             }
             LectureSort::Title => {
-                list.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+                list.sort_by_key(|a| a.title.to_lowercase());
             }
         }
         list
     }
 
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.settings.theme_mode = match self.settings.theme_mode {
-            StoredThemeMode::Dark => StoredThemeMode::Light,
-            StoredThemeMode::Light => StoredThemeMode::Dark,
-        };
-        let _ = self.storage.save_settings(&self.settings);
-        let next_theme = theme_from_settings(&self.settings);
-        Theme::fade(next_theme, cx);
-        cx.notify();
-    }
-
-    pub fn apply_settings(&mut self, next: AppSettings, cx: &mut Context<Self>) {
-        let mode_changed = self.settings.theme_mode != next.theme_mode;
-        self.settings = next;
-        let _ = self.storage.save_settings(&self.settings);
-        cx.set_reduce_motion(self.settings.reduce_motion);
-        let target_theme = theme_from_settings(&self.settings);
-        if mode_changed {
-            Theme::fade(target_theme, cx);
-        } else {
-            cx.set_global(target_theme);
-            cx.refresh_windows();
-        }
-        cx.notify();
-    }
-
-    /// Spawn the isolated WebKitGTK `lectureright-auth` helper window for Newcastle ReCap SSO.
-    pub fn sign_in_with_webview(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.auth, AuthStatus::SigningIn) {
-            return;
-        }
-        let host = sanitize_host(&self.settings.panopto_host);
-        self.auth = AuthStatus::SigningIn;
-        self.recap_error = None;
-        cx.notify();
-
-        let helper_bin = resolve_auth_helper_binary();
-        let host_clone = host.clone();
-        let rx = spawn_tokio(async move {
-            let output = Command::new(&helper_bin)
-                .arg("--host")
-                .arg(&host_clone)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Could not launch `{}` ({e}). Build with `cargo build --workspace` or use Paste Session Cookie.",
-                        helper_bin.display()
-                    )
-                })?;
-
-            if !output.status.success() {
-                if output.status.code() == Some(2) {
-                    return Err("Sign-in window closed before completing SSO.".to_string());
-                }
-                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(if err.is_empty() {
-                    format!("Sign-in helper exited with status {}", output.status)
-                } else {
-                    err
-                });
-            }
-
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let parsed: HelperAuthOutput = serde_json::from_str(&stdout)
-                .map_err(|e| format!("Invalid session JSON from sign-in helper: {e}"))?;
-
-            Ok(PanoptoSession {
-                host: sanitize_host(&parsed.host),
-                cookie_header: parsed.cookie_header,
-                cookies: parsed.cookies,
-                captured_at: chrono::Utc::now().to_rfc3339(),
-            })
-        });
-
-        cx.spawn(async move |this, cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("Sign-in task aborted.".to_string()));
-            let _ = this.update(cx, |st, cx| match result {
-                Ok(session) => {
-                    let host = session.host.clone();
-                    let _ = st.storage.save_session(&session);
-                    st.settings.panopto_host = host.clone();
-                    let _ = st.storage.save_settings(&st.settings);
-                    st.session = Some(session);
-                    st.auth = AuthStatus::SignedIn { host: host.clone() };
-                    st.push_toast(
-                        "Signed in to Panopto ReCap",
-                        Some(format!("Connected to {host}")),
-                        ToastKind::Success,
-                        cx,
-                    );
-                    st.refresh_recap(cx);
-                }
-                Err(msg) => {
-                    st.auth = AuthStatus::SignedOut;
-                    st.recap_error = Some(msg.clone());
-                    st.push_toast(
-                        "ReCap sign-in incomplete",
-                        Some(msg),
-                        ToastKind::Warning,
-                        cx,
-                    );
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Fallback: connect directly using a pasted Panopto Cookie header.
-    pub fn connect_with_cookie(
-        &mut self,
-        host: String,
-        cookie_header: String,
-        cx: &mut Context<Self>,
-    ) {
-        let host = sanitize_host(&host);
-        if cookie_header.trim().is_empty() {
+    fn persist_settings(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.storage.save_settings(&self.settings) {
             self.push_toast(
-                "Missing cookie header",
-                Some("Paste your .ASPXAUTH cookie from recap.cloud.panopto.eu.".into()),
-                ToastKind::Warning,
-                cx,
-            );
-            return;
-        }
-        let session = PanoptoSession::from_cookie_header(host.clone(), cookie_header);
-        if let Err(e) = self.storage.save_session(&session) {
-            self.push_toast(
-                "Could not save session",
-                Some(e.to_string()),
+                "Settings applied for this session only",
+                Some(err.to_string()),
                 ToastKind::Error,
                 cx,
             );
-            return;
         }
-        self.settings.panopto_host = host.clone();
-        let _ = self.storage.save_settings(&self.settings);
-        self.session = Some(session);
-        self.auth = AuthStatus::SignedIn { host };
-        self.modal = ActiveModal::None;
-        self.refresh_recap(cx);
-        cx.notify();
     }
 
-    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        let _ = self.storage.clear_session();
-        self.session = None;
-        self.auth = AuthStatus::SignedOut;
-        self.recap_lectures.clear();
-        self.recap_folders.clear();
-        self.recap_error = None;
-        self.push_toast(
-            "Signed out of ReCap",
-            Some("Local saved notes remain in your module library.".into()),
-            ToastKind::Info,
-            cx,
-        );
-        cx.notify();
-    }
-
-    pub fn refresh_recap(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            return;
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.settings.clone();
+        next.theme_mode = match next.theme_mode {
+            StoredThemeMode::Dark => StoredThemeMode::Light,
+            StoredThemeMode::Light => StoredThemeMode::Dark,
         };
-        self.recap_loading = true;
-        self.recap_error = None;
-        cx.notify();
-
-        let rx = spawn_tokio(async move {
-            let client = PanoptoClient::new(session)?;
-            client.list_lectures(None, None, 0, 150).await
-        });
-
-        cx.spawn(async move |this, cx| {
-            let result = rx.await;
-            let _ = this.update(cx, |st, cx| {
-                st.recap_loading = false;
-                match result {
-                    Ok(Ok((lectures, folders))) => {
-                        st.recap_lectures = lectures;
-                        st.recap_folders = folders;
-                        st.recap_error = None;
-                    }
-                    Ok(Err(err)) => {
-                        let is_expired = matches!(
-                            err,
-                            lectureright_core::panopto::PanoptoError::SessionExpired
-                        );
-                        if is_expired {
-                            st.auth = AuthStatus::SignedOut;
-                        }
-                        st.recap_error = Some(err.to_string());
-                        st.push_toast(
-                            "ReCap fetch failed",
-                            Some(err.to_string()),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    }
-                    Err(_) => {
-                        st.recap_error = Some("Background ReCap fetch aborted.".into());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.apply_settings(next, cx);
     }
 
-    pub fn run_diagnostic(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            self.diagnostic_text = Some("Not signed into Panopto ReCap.".to_string());
-            cx.notify();
-            return;
-        };
-        let rx = spawn_tokio(async move {
-            match PanoptoClient::new(session) {
-                Ok(client) => client.diagnostic_report().await,
-                Err(e) => format!("Client init error: {e}"),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(report) = rx.await {
-                let _ = this.update(cx, |st, cx| {
-                    st.diagnostic_text = Some(report);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub fn generate_notes_for_lecture(&mut self, lecture: RecapLecture, cx: &mut Context<Self>) {
-        if self.generation.is_some() {
-            self.push_toast(
-                "Generation already in progress",
-                Some("Wait for the current lecture to finish or cancel it first.".into()),
-                ToastKind::Warning,
-                cx,
-            );
-            return;
-        }
-        let Some(session) = self.session.clone() else {
-            self.push_toast(
-                "Not signed in",
-                Some("Sign in to Panopto ReCap before downloading audio.".into()),
-                ToastKind::Warning,
-                cx,
-            );
-            return;
-        };
-
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        let job_id = uuid::Uuid::new_v4().to_string();
-        self.generation = Some(GenerationJob {
-            job_id: job_id.clone(),
-            session_id: Some(lecture.id.clone()),
-            title: lecture.title.clone(),
-            module_name: lecture.module_name.clone(),
-            stage: GenerationStage::PreparingModels,
-            cancel_tx: Arc::new(Mutex::new(Some(cancel_tx))),
-        });
-        cx.notify();
-
-        let agy_bin = self.settings.agy_binary.clone();
-        let model = self.settings.agy_model.clone();
-        let storage = self.storage.clone();
-        let host = session.host.clone();
-
-        let session_id = lecture.id.clone();
-        let prompt = transcription::vocabulary(&lecture, &self.library);
-        let (stages, mut updates) = tokio::sync::mpsc::unbounded_channel();
-        let transcript_rx = spawn_tokio(async move {
-            let mut cancel_rx = cancel_rx;
-            let prepare = async {
-                let models = transcription::prepare_models()
-                    .await
-                    .map_err(|e| format!("Model setup failed: {e}"))?;
-                let _ = stages.send(GenerationStage::DownloadingAudio);
-                let client = PanoptoClient::new(session).map_err(|e| e.to_string())?;
-                let audio = client
-                    .download_audio(&session_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let _ = stages.send(GenerationStage::Transcribing);
-                transcription::transcribe(&models, audio.path(), &prompt)
-                    .await
-                    .map_err(|e| e.to_string())
-            };
-            tokio::select! {
-                _ = &mut cancel_rx => Err("Cancelled".to_owned()),
-                result = prepare => result.map(|text| (text, cancel_rx)),
-            }
-        });
-
-        cx.spawn(async move |this, cx| {
-            while let Some(stage) = updates.recv().await {
-                let _ = this.update(cx, |st, cx| {
-                    if let Some(job) = st.generation.as_mut().filter(|job| job.job_id == job_id) {
-                        job.stage = stage;
-                        cx.notify();
-                    }
-                });
-            }
-            let (transcript, cancel_rx) = match transcript_rx
-                .await
-                .unwrap_or_else(|_| Err("Audio task stopped unexpectedly".into()))
-            {
-                Ok(result) => result,
-                Err(err) => {
-                    let _ = this.update(cx, |st, cx| {
-                        if st
-                            .generation
-                            .as_ref()
-                            .is_some_and(|job| job.job_id == job_id)
-                        {
-                            st.generation = None;
-                            st.push_toast(
-                                "Lecture transcription failed",
-                                Some(err),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        }
-                    });
-                    return;
-                }
-            };
-
-            // Advance progress stage to Hydrogen High distillation.
-            let still_running = this
-                .update(cx, |st, cx| {
-                    if let Some(ref mut job) = st.generation {
-                        if job.job_id == job_id {
-                            job.stage = GenerationStage::GeneratingNotes;
-                            cx.notify();
-                            return true;
-                        }
-                    }
-                    false
-                })
-                .unwrap_or(false);
-
-            if !still_running {
+    pub fn apply_settings(&mut self, mut next: AppSettings, cx: &mut Context<Self>) {
+        let host = match canonical_host(&next.panopto_host) {
+            Ok(h) => h,
+            Err(msg) => {
+                self.push_toast("Invalid ReCap host", Some(msg.into()), ToastKind::Error, cx);
                 return;
             }
-
-            let req = GenerationRequest {
-                lecture_title: lecture.title.clone(),
-                module_code: lecture.module_code.clone(),
-                module_name: lecture.module_name.clone(),
-                lecture_date: lecture.start_time.clone(),
-                duration_minutes: lecture.duration_seconds.map(|s| (s / 60).max(1) as u32),
-                source: NoteSource::Panopto {
-                    host,
-                    session_id: lecture.id.clone(),
-                    folder_id: Some(lecture.folder_id.clone()),
-                    viewer_url: Some(lecture.viewer_url.clone()),
-                },
-                transcript_text: transcript.clone(),
-            };
-
-            let gen_rx = spawn_tokio(async move {
-                generate_study_note(&agy_bin, &model, &req, Some(cancel_rx)).await
-            });
-
-            let gen_res = gen_rx.await;
-            let _ = this.update(cx, |st, cx| {
-                if !st
-                    .generation
-                    .as_ref()
-                    .is_some_and(|job| job.job_id == job_id)
-                {
-                    return;
-                }
-                match gen_res {
-                    Ok(Ok(note)) => {
-                        if let Some(ref mut job) = st.generation {
-                            job.stage = GenerationStage::Saving;
-                        }
-                        match storage.save_note(&note, Some(&transcript)) {
-                            Ok(updated_library) => {
-                                let note_id = note.id.clone();
-                                let module_label = note.module_name.clone();
-                                st.library = updated_library;
-                                st.show_storage_warning(cx);
-                                st.generation = None;
-                                st.active_note = Some(note);
-                                st.active_note_transcript = Some(transcript);
-                                st.active_route = Route::NoteReader(note_id);
-                                st.revealed_answers.clear();
-                                st.push_toast(
-                                    "Study notes ready",
-                                    Some(format!("Filed under {module_label}")),
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                            }
-                            Err(e) => {
-                                st.generation = None;
-                                st.push_toast(
-                                    "Could not save study notes",
-                                    Some(e.to_string()),
-                                    ToastKind::Error,
-                                    cx,
-                                );
-                            }
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        st.generation = None;
-                        st.push_toast(
-                            "Note generation failed",
-                            Some(err.to_string()),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    }
-                    Err(_) => {
-                        st.generation = None;
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn regenerate_active_note(&mut self, cx: &mut Context<Self>) {
-        let Some(note) = self.active_note.clone() else {
-            return;
         };
-        let Some(plain_text) = self
-            .active_note_transcript
-            .clone()
-            .filter(|text| !text.trim().is_empty())
-        else {
-            self.push_toast(
-                "No cached transcript",
-                Some("Re-generate this lecture from the Panopto ReCap browser.".into()),
-                ToastKind::Warning,
-                cx,
-            );
-            return;
-        };
-        if self.generation.is_some() {
-            self.push_toast(
-                "Generation already in progress",
-                Some("Wait for the current lecture to finish or cancel it first.".into()),
-                ToastKind::Warning,
-                cx,
-            );
-            return;
+        if host != self.settings.panopto_host {
+            self.invalidate_account();
+            self.clear_disk_session(cx);
         }
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        let job_id = uuid::Uuid::new_v4().to_string();
-        self.generation = Some(GenerationJob {
-            job_id,
-            session_id: None,
-            title: note.title.clone(),
-            module_name: note.module_name.clone(),
-            stage: GenerationStage::GeneratingNotes,
-            cancel_tx: Arc::new(Mutex::new(Some(cancel_tx))),
-        });
-        self.modal = ActiveModal::None;
-        cx.notify();
-
-        let agy_bin = self.settings.agy_binary.clone();
-        let model = self.settings.agy_model.clone();
-        let storage = self.storage.clone();
-
-        let req = GenerationRequest {
-            lecture_title: note.title,
-            module_code: note.module_code,
-            module_name: note.module_name,
-            lecture_date: note.lecture_date,
-            duration_minutes: note.duration_minutes,
-            source: note.source,
-            transcript_text: plain_text.clone(),
-        };
-
-        let gen_rx = spawn_tokio(async move {
-            generate_study_note(&agy_bin, &model, &req, Some(cancel_rx)).await
-        });
-
-        cx.spawn(async move |this, cx| {
-            let gen_res = gen_rx.await;
-            let _ = this.update(cx, |st, cx| match gen_res {
-                Ok(Ok(note)) => match storage.save_note(&note, Some(&plain_text)) {
-                    Ok(updated_library) => {
-                        let note_id = note.id.clone();
-                        let module_label = note.module_name.clone();
-                        st.library = updated_library;
-                        st.show_storage_warning(cx);
-                        st.generation = None;
-                        st.active_note = Some(note);
-                        st.active_note_transcript = Some(plain_text);
-                        st.active_route = Route::NoteReader(note_id);
-                        st.revealed_answers.clear();
-                        st.push_toast(
-                            "Study notes generated",
-                            Some(format!("Filed under {module_label}")),
-                            ToastKind::Success,
-                            cx,
-                        );
-                    }
-                    Err(e) => {
-                        st.generation = None;
-                        st.push_toast(
-                            "Could not save notes",
-                            Some(e.to_string()),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    }
-                },
-                Ok(Err(err)) => {
-                    st.generation = None;
-                    st.push_toast(
-                        "Note generation failed",
-                        Some(err.to_string()),
-                        ToastKind::Error,
-                        cx,
-                    );
-                }
-                Err(_) => {
-                    st.generation = None;
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn cancel_generation(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = self.generation.take() {
-            if let Ok(mut guard) = job.cancel_tx.lock() {
-                if let Some(tx) = guard.take() {
-                    let _ = tx.send(());
-                }
-            }
-            self.push_toast("Cancelled generation", Some(job.title), ToastKind::Info, cx);
-        }
+        next.panopto_host = host;
+        let animate = self.settings.theme_mode != next.theme_mode;
+        self.settings = next;
+        self.persist_settings(cx);
+        cx.set_reduce_motion(self.settings.reduce_motion);
+        Theme::apply(theme_from_settings(&self.settings), animate, cx);
         cx.notify();
     }
 
@@ -995,13 +503,19 @@ impl AppState {
         &mut self,
         note_id: &str,
         raw_module_name: &str,
+        existing: bool,
         cx: &mut Context<Self>,
     ) {
-        let (code, display) = normalize_module_name(raw_module_name);
-        match self.storage.move_note_to_module(note_id, &display, code) {
+        let result = if existing {
+            self.storage.move_to_existing(note_id, raw_module_name)
+        } else {
+            let (code, display) = normalize_module_name(raw_module_name);
+            self.storage.move_note_to_module(note_id, &display, code)
+        };
+        match result {
             Ok((updated_note, updated_lib)) => {
-                self.library = updated_lib;
-                self.show_storage_warning(cx);
+                let display = updated_note.module_name.clone();
+                self.install_index(updated_lib, cx);
                 if self
                     .active_note
                     .as_ref()
@@ -1031,40 +545,58 @@ impl AppState {
     }
 
     pub fn rename_module(&mut self, module_id: &str, new_name: &str, cx: &mut Context<Self>) {
-        match self.storage.rename_module(module_id, new_name) {
-            Ok(updated_lib) => {
-                self.library = updated_lib;
-                self.show_storage_warning(cx);
-                if let Some(ref active) = self.active_note {
-                    if let Ok(reloaded) = self.storage.load_note(&active.id) {
-                        self.active_note = Some(reloaded);
-                    }
-                }
-                self.modal = ActiveModal::None;
-                self.push_toast(
-                    "Module renamed",
-                    Some(new_name.to_string()),
-                    ToastKind::Success,
-                    cx,
-                );
-            }
-            Err(e) => {
-                self.push_toast(
-                    "Could not rename module",
-                    Some(e.to_string()),
-                    ToastKind::Error,
-                    cx,
-                );
-            }
+        if self.renaming || new_name.trim().is_empty() {
+            return;
         }
-        cx.notify();
+        let module = module_id.to_owned();
+        let name = new_name.trim().to_owned();
+        let storage = self.storage.clone();
+        let epoch = self.library_epoch;
+        self.renaming = true;
+        self.close_modal(cx);
+        let task = crate::runtime::tokio_runtime()
+            .spawn_blocking(move || storage.rename_module(&module, &name));
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |st, cx| {
+                st.renaming = false;
+                match result {
+                    Ok(index) => {
+                        if epoch == st.library_epoch {
+                            st.install_index(index, cx);
+                        } else if let Ok(latest) = st.storage.load_library() {
+                            st.install_index(latest, cx);
+                        }
+                        if let Some(note) = &mut st.active_note
+                            && let Some(n) = st.library.notes.iter().find(|n| n.id == note.id)
+                        {
+                            note.module_name = n.module_name.clone();
+                            note.module_code = n.module_code.clone();
+                        }
+                        st.push_toast("Module renamed", None, ToastKind::Success, cx);
+                    }
+                    Err(e) => st.push_toast(
+                        "Could not rename module",
+                        Some(e.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn delete_note(&mut self, note_id: &str, cx: &mut Context<Self>) {
+        if self.modal != ActiveModal::Delete(note_id.to_string()) {
+            return;
+        }
+        self.close_modal(cx);
         match self.storage.delete_note(note_id) {
             Ok(updated_lib) => {
+                self.library_epoch += 1;
                 self.library = updated_lib;
-                if self.active_route == Route::NoteReader(note_id.to_string()) {
+                if self.active_note.as_ref().is_some_and(|n| n.id == note_id) {
                     self.active_note = None;
                     self.active_note_transcript = None;
                     self.active_route = Route::RecapBrowser;
@@ -1087,7 +619,7 @@ impl AppState {
         cx.notify();
     }
 
-    /// Instant metadata fuzzy search for the `Ctrl+K` Quick Switcher.
+    /// Ranked metadata search for the `Ctrl+K` Quick Switcher.
     pub fn quick_search(&self, query: &str) -> Vec<QuickSearchHit> {
         let q = query.trim().to_lowercase();
         let mut hits = Vec::new();
@@ -1095,7 +627,11 @@ impl AppState {
         for note in &self.library.notes {
             let note_match = q.is_empty()
                 || note.title.to_lowercase().contains(&q)
-                || note.module_name.to_lowercase().contains(&q);
+                || note.module_name.to_lowercase().contains(&q)
+                || note
+                    .module_code
+                    .as_ref()
+                    .is_some_and(|c| c.to_lowercase().contains(&q));
             if note_match {
                 hits.push(QuickSearchHit {
                     title: note.title.clone(),
@@ -1142,16 +678,36 @@ impl AppState {
         }
 
         // Cached ReCap lectures
-        for lec in self.recap_lectures.iter().take(40) {
+        let mut remote = Vec::new();
+        for lec in &self.recap_lectures {
             if !q.is_empty()
                 && (lec.title.to_lowercase().contains(&q)
-                    || lec.module_name.to_lowercase().contains(&q))
+                    || lec.module_name.to_lowercase().contains(&q)
+                    || lec
+                        .module_code
+                        .as_ref()
+                        .is_some_and(|c| c.to_lowercase().contains(&q)))
             {
-                hits.push(QuickSearchHit {
+                let existing = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| self.library.find_note_by_session(&s.host, &lec.id));
+                let verb = if existing.is_some() {
+                    "Open notes"
+                } else {
+                    "Generate notes"
+                };
+                remote.push(QuickSearchHit {
                     title: lec.title.clone(),
-                    subtitle: format!("Generate notes · {}", lec.module_name),
+                    subtitle: format!("{verb} · {}", lec.module_name),
                     badge: "ReCap".to_string(),
-                    action: QuickSearchAction::GenerateLecture(lec.clone()),
+                    action: match existing {
+                        Some(note) => QuickSearchAction::OpenNote {
+                            note_id: note.id.clone(),
+                            section_id: None,
+                        },
+                        None => QuickSearchAction::GenerateLecture(lec.clone()),
+                    },
                 });
             }
         }
@@ -1175,17 +731,18 @@ impl AppState {
             ),
             (
                 "Open Settings",
-                "Configure theme, typography, Panopto host, and Hydrogen High model",
+                "Configure theme, typography, Panopto host, and local CLI agent",
                 QuickSearchAction::OpenSettings,
             ),
         ];
 
+        let mut matched = Vec::new();
         for (title, subtitle, action) in commands {
             if q.is_empty()
                 || title.to_lowercase().contains(&q)
                 || subtitle.to_lowercase().contains(&q)
             {
-                hits.push(QuickSearchHit {
+                matched.push(QuickSearchHit {
                     title: title.to_string(),
                     subtitle: subtitle.to_string(),
                     badge: "Command".to_string(),
@@ -1194,19 +751,143 @@ impl AppState {
             }
         }
 
-        hits.truncate(16);
+        let rank = |h: &QuickSearchHit| {
+            let title = h.title.to_lowercase();
+            if title == q {
+                0
+            } else if title.starts_with(&q) {
+                1
+            } else if title.contains(&q) {
+                2
+            } else {
+                3
+            }
+        };
+        // Reserve room for matching commands and the four best recordings,
+        // then fill any remaining slots by relevance across the whole cache.
+        remote.sort_by_cached_key(rank);
+        let extra = remote.split_off(remote.len().min(4));
+        hits.extend(extra);
+        hits.sort_by_cached_key(rank);
+        hits.truncate(16 - matched.len() - remote.len());
+        hits.extend(remote);
+        hits.extend(matched);
+        hits.sort_by_cached_key(rank);
         hits
     }
 }
 
 fn resolve_auth_helper_binary() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("lectureright-auth");
-            if sibling.exists() {
-                return sibling;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("lectureright-auth");
+        if sibling.exists() {
+            return sibling;
         }
     }
     PathBuf::from("lectureright-auth")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::new(Storage::at_root(dir.path().into()).unwrap());
+        (dir, st)
+    }
+
+    fn lecture(i: usize) -> RecapLecture {
+        RecapLecture {
+            id: i.to_string(),
+            title: format!("Settings lecture {i}"),
+            folder_id: (i % 13).to_string(),
+            folder_raw_name: "Course".into(),
+            module_code: None,
+            module_name: "Course".into(),
+            start_time: None,
+            duration_seconds: None,
+            viewer_url: String::new(),
+            has_captions_hint: false,
+        }
+    }
+
+    #[test]
+    fn search_and_page_merge_reach_every_recording() {
+        let (_dir, mut st) = state();
+        let folders = (0..13)
+            .map(|i| RecapFolder {
+                id: i.to_string(),
+                raw_name: "Course".into(),
+                module_code: None,
+                display_name: format!("Course {i}"),
+            })
+            .collect();
+        st.accept_page(0, ((0..150).map(lecture).collect(), folders));
+        st.accept_page(1, ((140..235).map(lecture).collect(), vec![]));
+        assert_eq!(st.recap_lectures.len(), 235);
+        assert_eq!(st.recap_folders.len(), 13);
+        st.recap_folder_filter = Some("12".into());
+        assert!(!st.filtered_recap_lectures().is_empty());
+        assert_eq!(
+            st.quick_search("lecture 234")[0].title,
+            "Settings lecture 234"
+        );
+        st.library.notes = vec![st.library.notes[0].clone(); 25];
+        for note in &mut st.library.notes {
+            note.title = "Settings".into();
+        }
+        let results = st.quick_search("settings");
+        assert_eq!(results.len(), 16);
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r.action, QuickSearchAction::OpenSettings))
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r.action, QuickSearchAction::GenerateLecture(_)))
+        );
+        st.accept_page(2, (vec![lecture(234)], vec![]));
+        assert!(st.next_page.is_none());
+        st.accept_page(0, (vec![], vec![]));
+        assert!(st.recap_lectures.is_empty());
+    }
+
+    #[test]
+    fn account_change_isolates_callbacks_and_keeps_local_notes() {
+        let (_dir, mut st) = state();
+        assert!(!st.can_regenerate());
+        st.active_note_transcript = Some("Real lecture text".into());
+        assert!(st.can_regenerate());
+        st.recap_search = "account A".into();
+        st.recap_folder_filter = Some("old".into());
+        st.recap_lectures.push(lecture(0));
+        st.diagnostic_text = Some("old report".into());
+        let epoch = st.account_epoch;
+        let diag = st.diagnostic_epoch;
+        st.invalidate_account();
+        assert_ne!(epoch, st.account_epoch);
+        assert_ne!(diag, st.diagnostic_epoch);
+        assert!(st.recap_lectures.is_empty() && st.recap_search.is_empty());
+        assert!(st.recap_folder_filter.is_none() && st.diagnostic_text.is_none());
+        assert!(st.active_note.is_some());
+    }
+
+    #[test]
+    fn startup_does_not_trust_disk_session() {
+        let (dir, st) = state();
+        st.storage
+            .save_session(&PanoptoSession::from_cookie_header(
+                "tenant.test",
+                ".ASPXAUTH=fixture",
+            ))
+            .unwrap();
+        let reopened = AppState::new(Storage::at_root(dir.path().into()).unwrap());
+        assert_eq!(reopened.auth, AuthStatus::SignedOut);
+        assert!(reopened.session.is_none());
+    }
 }

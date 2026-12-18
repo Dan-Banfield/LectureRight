@@ -264,10 +264,10 @@ impl<'a> Parser<'a> {
             if self.pos >= self.src.len() {
                 break;
             }
-            if let Some(s) = stop {
-                if self.starts_with(s) {
-                    break;
-                }
+            if let Some(s) = stop
+                && self.starts_with(s)
+            {
+                break;
             }
             if matches!(self.peek(), Some('}')) && stop.is_none() {
                 break;

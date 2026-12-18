@@ -4,7 +4,7 @@ pub mod diagram;
 pub mod math;
 
 use gpui::{
-    App, ClipboardItem, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    App, ClipboardItem, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 use lectureright_core::note::to_markdown;
@@ -21,14 +21,14 @@ use self::blocks::{render_block, render_glossary, render_hero, render_self_check
 pub fn render_note_reader(
     app_state: &Entity<AppState>,
     reader_scroll: &Scrollbar,
-    room: Room,
+    content_width: Pixels,
     reader_mode: bool,
     toggle: Button,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
     let st = app_state.read(cx);
-    let Some(note) = st.active_note.clone() else {
+    let Some(note) = st.active_note.as_ref() else {
         return div()
             .size_full()
             .flex()
@@ -41,7 +41,6 @@ pub fn render_note_reader(
     let has_transcript = st.active_note_transcript.is_some();
     let note_id = note.id.clone();
 
-    let note_for_md = note.clone();
     let state_md = app_state.clone();
     let state_tr = app_state.clone();
     let state_move = app_state.clone();
@@ -113,7 +112,10 @@ pub fn render_note_reader(
                         .icon(Icon::Copy)
                         .label("Markdown")
                         .on_click(move |_, _, cx| {
-                            let md = to_markdown(&note_for_md);
+                            let Some(current) = state_md.read(cx).active_note.as_ref() else {
+                                return;
+                            };
+                            let md = to_markdown(current);
                             cx.write_to_clipboard(ClipboardItem::new_string(md));
                             state_md.update(cx, |st, cx| {
                                 st.push_toast(
@@ -151,13 +153,14 @@ pub fn render_note_reader(
                             });
                         }),
                 )
-                .when(has_transcript, |d| {
+                .when(st.can_regenerate(), |d| {
                     d.child(
                         Button::new("reader-regen")
+                            .disabled(st.generation.is_some())
                             .ghost()
                             .small()
                             .icon(Icon::Refresh)
-                            .aria_label_text("Regenerate notes with Hydrogen High")
+                            .aria_label_text("Regenerate notes with selected agent")
                             .on_click(move |_, _, cx| {
                                 state_regen.update(cx, |st, cx| st.regenerate_active_note(cx));
                             }),
@@ -170,13 +173,56 @@ pub fn render_note_reader(
                         .icon(Icon::Trash)
                         .aria_label_text("Delete note")
                         .on_click(move |_, _, cx| {
-                            state_del.update(cx, |st, cx| st.delete_note(&note_id_del, cx));
+                            state_del.update(cx, |st, cx| {
+                                st.open_modal(ActiveModal::Delete(note_id_del.clone()), cx)
+                            });
                         }),
                 ),
         );
 
     // Reading body column
+    let target = st.active_section_target.clone();
+    let epoch = st.reader_epoch;
+    let pending = app_state.clone();
+    let bar = reader_scroll.clone();
+    let count = note.sections.len();
+    let has_glossary = !reader_mode && !note.glossary.is_empty();
+    let show_outline =
+        reader_mode || (Room::of(content_width).at_least(Room::Wide) && !note.sections.is_empty());
+    let outline_width = if reader_mode { 320.0 } else { 210.0 };
+    let article_width =
+        (f32::from(content_width) - if show_outline { outline_width } else { 0.0 }).min(780.0);
+    let block_width = (article_width - 56.0).max(0.0);
+    let target_idx = target.as_deref().and_then(|id| match id {
+        "glossary" if has_glossary => Some(count + 1),
+        "self-check" => Some(count + 1 + usize::from(has_glossary)),
+        _ => note.sections.iter().position(|s| s.id == id).map(|i| i + 1),
+    });
     let mut article = div()
+        .when(target.is_some(), |article| {
+            article.on_children_prepainted(move |bounds, window, _| {
+                let Some(ref id) = target else { return };
+                // Relative to the hero, so current scroll and window origin cancel out.
+                let y = target_idx
+                    .and_then(|i| bounds.get(i))
+                    .map(|b| b.origin.y - bounds[0].origin.y);
+                let bar = bar.clone();
+                let state = pending.clone();
+                let id = id.clone();
+                window.on_next_frame(move |_, cx| {
+                    state.update(cx, |s, cx| {
+                        if s.reader_epoch == epoch && s.active_section_target.as_ref() == Some(&id)
+                        {
+                            s.active_section_target = None;
+                            if let Some(y) = y {
+                                bar.scroll_to_y(y);
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+        })
         .w_full()
         .max_w(px(780.0))
         .mx_auto()
@@ -185,7 +231,7 @@ pub fn render_note_reader(
         .flex()
         .flex_col()
         .gap(px(26.0))
-        .child(render_hero(&note, cx));
+        .child(render_hero(note, cx));
 
     for (sec_idx, section) in note.sections.iter().enumerate() {
         let mut sec_el = div().w_full().flex().flex_col().gap(px(14.0)).child(
@@ -215,7 +261,7 @@ pub fn render_note_reader(
 
         for (blk_idx, block) in section.blocks.iter().enumerate() {
             let key = format!("{}-{sec_idx}-{blk_idx}", note.id);
-            sec_el = sec_el.child(render_block(&key, block, app_state, cx));
+            sec_el = sec_el.child(render_block(&key, block, block_width, app_state, cx));
         }
 
         article = article.child(sec_el);
@@ -237,14 +283,11 @@ pub fn render_note_reader(
     // Bottom breathing room
     article = article.child(div().h(px(64.0)));
 
-    let show_outline = reader_mode || (room.at_least(Room::Wide) && !note.sections.is_empty());
-    let total_sections = note.sections.len().max(1);
-
     let outline_rail = show_outline.then(|| {
         let mut items = Vec::new();
         for (i, sec) in note.sections.iter().enumerate() {
-            let scroll = reader_scroll.clone();
-            let est_y = px(260.0 + i as f32 * 520.0);
+            let state = app_state.clone();
+            let target = sec.id.clone();
             items.push(
                 div()
                     .id(SharedString::from(format!("toc-{i}-{}", sec.id)))
@@ -255,8 +298,11 @@ pub fn render_note_reader(
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.table_hover).text_color(theme.foreground))
-                    .on_click(move |_, _, _| {
-                        scroll.scroll_to_y(est_y);
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| {
+                            s.active_section_target = Some(target.clone());
+                            cx.notify();
+                        });
                     })
                     .child(ClippedText::new(
                         SharedString::from(format!("toc-txt-{i}")),
@@ -265,8 +311,8 @@ pub fn render_note_reader(
             );
         }
         if !reader_mode && !note.glossary.is_empty() {
-            let scroll = reader_scroll.clone();
-            let est_y = px(260.0 + total_sections as f32 * 520.0);
+            let state = app_state.clone();
+            let target = String::from("glossary");
             items.push(
                 div()
                     .id("toc-glossary")
@@ -277,20 +323,18 @@ pub fn render_note_reader(
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.table_hover).text_color(theme.foreground))
-                    .on_click(move |_, _, _| {
-                        scroll.scroll_to_y(est_y);
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| {
+                            s.active_section_target = Some(target.clone());
+                            cx.notify();
+                        });
                     })
                     .child("Glossary & Key Terms"),
             );
         }
         if !note.self_check.is_empty() {
-            let scroll = reader_scroll.clone();
-            let glossary_offset = if !reader_mode && !note.glossary.is_empty() {
-                540.0
-            } else {
-                0.0
-            };
-            let est_y = px(260.0 + total_sections as f32 * 520.0 + glossary_offset);
+            let state = app_state.clone();
+            let target = String::from("self-check");
             items.push(
                 div()
                     .id("toc-self-check")
@@ -301,15 +345,18 @@ pub fn render_note_reader(
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.table_hover).text_color(theme.foreground))
-                    .on_click(move |_, _, _| {
-                        scroll.scroll_to_y(est_y);
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| {
+                            s.active_section_target = Some(target.clone());
+                            cx.notify();
+                        });
                     })
                     .child("Self-Check Recall"),
             );
         }
 
         div()
-            .w(px(if reader_mode { 320.0 } else { 210.0 }))
+            .w(px(outline_width))
             .flex_shrink_0()
             .h_full()
             .border_l_1()

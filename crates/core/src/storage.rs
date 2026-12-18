@@ -4,13 +4,14 @@
 mod files;
 mod transaction;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::agents::AgentKind;
 use crate::generator::{DEFAULT_AGY_BINARY, DEFAULT_MODEL};
 use crate::note::{NoteSource, StudyNote, sample_study_note};
 use crate::panopto::{DEFAULT_PANOPTO_HOST, PanoptoSession};
@@ -39,8 +40,12 @@ pub struct AppSettings {
     pub blur_enabled: bool,
     pub reduce_motion: bool,
     pub panopto_host: String,
-    pub agy_binary: String,
-    pub agy_model: String,
+    #[serde(default)]
+    pub agent: AgentKind,
+    #[serde(alias = "agy_binary")]
+    pub agent_binary: String,
+    #[serde(alias = "agy_model")]
+    pub agent_model: String,
 }
 
 impl Default for AppSettings {
@@ -52,8 +57,9 @@ impl Default for AppSettings {
             blur_enabled: true,
             reduce_motion: false,
             panopto_host: DEFAULT_PANOPTO_HOST.to_string(),
-            agy_binary: DEFAULT_AGY_BINARY.to_string(),
-            agy_model: DEFAULT_MODEL.to_string(),
+            agent: AgentKind::Antigravity,
+            agent_binary: DEFAULT_AGY_BINARY.to_string(),
+            agent_model: DEFAULT_MODEL.to_string(),
         }
     }
 }
@@ -76,6 +82,8 @@ pub struct NoteSummary {
     pub module_name: String,
     pub lecture_date: Option<String>,
     pub duration_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panopto_host: Option<String>,
     pub panopto_session_id: Option<String>,
     pub generated_at: String,
     /// Indexed section headings & glossary terms for instant Ctrl+K Quick Switcher.
@@ -98,20 +106,30 @@ pub struct LibraryIndex {
     pub completed: std::collections::BTreeSet<String>,
 }
 
+pub fn session_key(host: &str, session: &str) -> String {
+    format!("panopto:{}:{session}", host.to_ascii_lowercase())
+}
+
 impl NoteSummary {
     pub fn completion_key(&self) -> String {
-        match &self.panopto_session_id {
-            Some(id) => format!("session:{id}"),
-            None => format!("note:{}", self.id),
+        match (&self.panopto_host, &self.panopto_session_id) {
+            (Some(host), Some(id)) => session_key(host, id),
+            _ => format!("note:{}", self.id),
         }
     }
 }
 
 impl LibraryIndex {
-    pub fn find_note_by_session(&self, session_id: &str) -> Option<&NoteSummary> {
+    pub fn find_note_by_session(&self, host: &str, session_id: &str) -> Option<&NoteSummary> {
         self.notes
             .iter()
-            .find(|n| n.panopto_session_id.as_deref() == Some(session_id))
+            .filter(|n| {
+                n.panopto_host
+                    .as_ref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(host))
+                    && n.panopto_session_id.as_deref() == Some(session_id)
+            })
+            .max_by(|a, b| a.generated_at.cmp(&b.generated_at).then(a.id.cmp(&b.id)))
     }
 
     pub fn notes_for_module(&self, module_id: &str) -> Vec<&NoteSummary> {
@@ -134,6 +152,18 @@ pub struct Storage {
     root: PathBuf,
 }
 
+#[cfg(test)]
+thread_local! {static INDEX_READS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+
+// A concurrent fork can hold a duplicate until exec. Release ownership
+// explicitly rather than relying on the last descriptor being closed.
+struct LibraryLock(fs::File);
+impl Drop for LibraryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Storage {
     pub fn default_xdg() -> Result<Self> {
         let base = dirs::data_dir()
@@ -152,7 +182,12 @@ impl Storage {
             files::private_dir(&store.root.join(name))?;
         }
         // Only migrate known application data. Leave installer binaries and XDG parents alone.
-        for name in ["settings.json", "session.json", "pending.json"] {
+        for name in [
+            "settings.json",
+            "session.json",
+            "pending.json",
+            "session.revoked",
+        ] {
             files::protect(&store.root.join(name))?;
         }
         for entry in fs::read_dir(&store.root)? {
@@ -203,11 +238,11 @@ impl Storage {
     }
 
     // The directory inode survives every index replacement. Never wait on the UI thread.
-    fn lock(&self) -> Result<fs::File> {
+    fn lock(&self) -> Result<LibraryLock> {
         let dir = files::directory(&self.root)?;
         dir.try_lock()
             .context("Library is busy in another operation. Try again.")?;
-        Ok(dir)
+        Ok(LibraryLock(dir))
     }
 
     pub fn root(&self) -> &Path {
@@ -251,7 +286,14 @@ impl Storage {
         files::replace(&self.settings_path(), &serde_json::to_vec_pretty(settings)?)
     }
 
+    fn revoked_path(&self) -> PathBuf {
+        self.root.join("session.revoked")
+    }
+
     pub fn load_session(&self) -> Option<PanoptoSession> {
+        if files::present(&self.revoked_path()).ok()? {
+            return None;
+        }
         files::read(&self.session_path())
             .ok()
             .flatten()
@@ -259,14 +301,21 @@ impl Storage {
     }
 
     pub fn save_session(&self, session: &PanoptoSession) -> Result<()> {
-        files::replace(&self.session_path(), &serde_json::to_vec_pretty(session)?)
+        // If replacement fails, do not authenticate a different account on restart.
+        files::replace(&self.revoked_path(), b"")?;
+        files::replace(&self.session_path(), &serde_json::to_vec_pretty(session)?)?;
+        files::remove(&self.revoked_path())
     }
 
     pub fn clear_session(&self) -> Result<()> {
-        files::remove(&self.session_path())
+        files::replace(&self.revoked_path(), b"")?;
+        files::remove(&self.session_path())?;
+        files::remove(&self.revoked_path())
     }
 
     fn read_index(&self) -> Result<Option<LibraryIndex>> {
+        #[cfg(test)]
+        INDEX_READS.set(INDEX_READS.get() + 1);
         files::protect(&self.library_path()).context("Library index inaccessible")?;
         let Some(raw) = files::read(&self.library_path()).context("Library index unreadable")?
         else {
@@ -291,6 +340,54 @@ impl Storage {
     fn current(&self) -> Result<Option<LibraryIndex>> {
         let mut index = self.read_index()?;
         self.finish_pending(index.as_mut())?;
+        // Only inspect legacy sources after recovery has restored the committed files.
+        if let Some(index) = &mut index {
+            for summary in &mut index.notes {
+                if summary.panopto_host.is_none()
+                    && summary.panopto_session_id.is_some()
+                    && let Ok(StudyNote {
+                        source:
+                            NoteSource::Panopto {
+                                host, session_id, ..
+                            },
+                        ..
+                    }) = self.read_note(summary)
+                    && summary.panopto_session_id.as_ref() == Some(&session_id)
+                {
+                    summary.panopto_host = crate::panopto::canonical_host(&host).ok();
+                }
+            }
+            // Never let an ambiguous key acquire a tenant later as a side effect
+            // of deleting a duplicate or downloading an unrelated recording.
+            let legacy: Vec<_> = index
+                .completed
+                .iter()
+                .filter_map(|k| k.strip_prefix("session:").map(str::to_owned))
+                .collect();
+            for id in legacy {
+                let hosts: HashSet<_> = index
+                    .notes
+                    .iter()
+                    .filter(|n| n.panopto_session_id.as_ref() == Some(&id))
+                    .map(|n| n.panopto_host.as_deref())
+                    .collect();
+                if hosts.len() == 1
+                    && let Some(Some(host)) = hosts.iter().next()
+                {
+                    index.completed.remove(&format!("session:{id}"));
+                    index.completed.insert(session_key(host, &id));
+                } else if !hosts.is_empty() {
+                    index.completed.remove(&format!("session:{id}"));
+                    index.completed.insert(format!("unassigned:{id}"));
+                }
+            }
+            let mut ids = HashSet::new();
+            if index.modules.iter().any(|m| !ids.insert(slugify(&m.id))) {
+                index.warning = Some(
+                    "Duplicate module IDs. Run lectureright --repair-modules to separate folders by their saved names and codes.".into(),
+                );
+            }
+        }
         if index.is_none() {
             let notes = self.root.join("notes");
             let transcripts = self.root.join("transcripts");
@@ -374,16 +471,12 @@ impl Storage {
         if let Some(index) = self.current()? {
             return Ok(index);
         }
-        self.publish(
-            None,
-            &sample_study_note(),
-            Some("Built-in sample lecture note showcasing LectureRight's custom GPUI renderer."),
-        )
+        self.publish(None, &sample_study_note(), Some(SAMPLE_TRANSCRIPT), None)
     }
 
     pub fn save_note(&self, note: &StudyNote, transcript: Option<&str>) -> Result<LibraryIndex> {
         let _lock = self.lock()?;
-        self.publish(self.writable()?, note, transcript)
+        self.publish(self.writable()?, note, transcript, None)
     }
 
     fn read_note(&self, summary: &NoteSummary) -> Result<StudyNote> {
@@ -420,7 +513,8 @@ impl Storage {
             .find(|n| n.id == note_id)
             .context("Note not found")?;
         let note = self.read_note(summary)?;
-        let transcript = files::read(&self.transcript_path(note_id)).ok().flatten();
+        let transcript = files::read(&self.transcript_path(note_id))
+            .context("Could not read cached transcript")?;
         Ok((note, transcript))
     }
 
@@ -486,29 +580,133 @@ impl Storage {
     pub fn delete_note(&self, note_id: &str) -> Result<LibraryIndex> {
         let _lock = self.lock()?;
         let mut index = self.writable()?.context("Missing library index")?;
-        if let Some(pos) = index.notes.iter().position(|n| n.id == note_id) {
-            let removed = index.notes.remove(pos);
-            if removed.panopto_session_id.is_none() {
-                index.completed.remove(&removed.completion_key());
+        let pos = index
+            .notes
+            .iter()
+            .position(|n| n.id == note_id)
+            .context("Note no longer exists")?;
+        let removed = index.notes.remove(pos);
+        if removed.panopto_session_id.is_none() {
+            index.completed.remove(&removed.completion_key());
+        }
+        if !index.notes.iter().any(|n| n.module_id == removed.module_id) {
+            index.modules.retain(|m| m.id != removed.module_id);
+        }
+        self.publish_delete(index, removed)
+    }
+
+    pub fn move_to_existing(&self, id: &str, module_id: &str) -> Result<(StudyNote, LibraryIndex)> {
+        let _lock = self.lock()?;
+        let index = self.writable()?.context("Missing library index")?;
+        let module = index
+            .modules
+            .iter()
+            .find(|m| m.id == module_id)
+            .context("Folder no longer exists")?;
+        let mut note = self.read_note(
+            index
+                .notes
+                .iter()
+                .find(|n| n.id == id)
+                .context("Note not found")?,
+        )?;
+        note.module_name = module.name.clone();
+        note.module_code = module.code.clone();
+        let index = self.publish(Some(index), &note, None, Some(module_id))?;
+        Ok((note, index))
+    }
+
+    // A repair commits one move at a time. On interruption, the remaining
+    // duplicate folders stay visible and the command can be run again.
+    pub fn repair_modules(&self) -> Result<LibraryIndex> {
+        let _lock = self.lock()?;
+        let mut index = self.current()?.context("No library")?;
+        anyhow::ensure!(
+            !files::present(&self.root.join("pending.json"))?,
+            "Pending cleanup"
+        );
+        while let Some(pos) = index.modules.iter().enumerate().position(|(i, m)| {
+            index.modules[..i]
+                .iter()
+                .any(|other| slugify(&other.id) == slugify(&m.id))
+        }) {
+            let folder = index.modules[pos].clone();
+            let shared = index.modules.iter().filter(|m| m.id == folder.id).count() > 1;
+            let matches = |n: &NoteSummary| {
+                n.module_id == folder.id
+                    && (!shared || (n.module_name == folder.name && n.module_code == folder.code))
+            };
+            let affected: Vec<_> = index.notes.iter().filter(|n| matches(n)).cloned().collect();
+            let new_id = unused_id(&index, &folder.id);
+            index.modules.push(ModuleFolder {
+                id: new_id.clone(),
+                ..folder.clone()
+            });
+            for summary in affected {
+                let note = self.read_note(&summary)?;
+                anyhow::ensure!(
+                    note.module_code == summary.module_code
+                        && note.module_name == summary.module_name,
+                    "Inconsistent module metadata"
+                );
+                index.warning = None;
+                index = self.publish(Some(index), &note, None, Some(&new_id))?;
+                anyhow::ensure!(index.warning.is_none(), "Repair paused for cleanup");
+                // Publishing sorts the folders. Remove only the original duplicate after all moves.
             }
-            files::directory(&self.root.join("notes"))?;
-            // Keep module folders only if they still have notes.
-            let used: BTreeMap<String, usize> =
-                index.notes.iter().fold(BTreeMap::new(), |mut acc, n| {
-                    *acc.entry(n.module_id.clone()).or_default() += 1;
-                    acc
-                });
-            index.modules.retain(|m| used.contains_key(&m.id));
+            let old = index
+                .modules
+                .iter()
+                .position(|m| m == &folder)
+                .context("Original folder disappeared during repair")?;
+            index.modules.remove(old);
+            index.warning = None;
             self.write_index(&mut index)?;
-            // A crash could still bring back the old index. Keep its files intact.
-            if let Some(warning) = &mut index.warning {
-                warning.push_str(" The note and any transcript were retained on disk.");
-                return Ok(index);
+            if index.warning.is_some() {
+                break;
             }
-            let _ = files::remove(&self.note_path(&removed.module_id, note_id));
-            let _ = files::remove(&self.transcript_path(note_id));
         }
         Ok(index)
+    }
+
+    /// Check the exact selected summary under the same lock as publication.
+    pub fn save_generated(
+        &self,
+        mut note: StudyNote,
+        text: &str,
+        expected: Option<&NoteSummary>,
+    ) -> Result<(StudyNote, LibraryIndex)> {
+        let _lock = self.lock()?;
+        let index = self.writable()?.context("Missing library index")?;
+        if let Some(old) = expected {
+            anyhow::ensure!(
+                index.notes.iter().any(|n| n == old),
+                "This note was moved, changed or deleted during generation. Reopen it and try again."
+            );
+            let previous = self.read_note(old)?;
+            note.id = previous.id;
+            note.source = previous.source;
+            note.module_code = previous.module_code;
+            note.module_name = previous.module_name;
+        } else if let NoteSource::Panopto {
+            host, session_id, ..
+        } = &note.source
+        {
+            anyhow::ensure!(
+                index.find_note_by_session(host, session_id).is_none(),
+                "Notes for this lecture were saved in another window."
+            );
+        }
+        let result = self.publish(
+            Some(index),
+            &note,
+            Some(text),
+            expected.map(|n| n.module_id.as_str()),
+        )?;
+        let saved = result.notes.last().context("Missing generated summary")?;
+        note.module_code = saved.module_code.clone();
+        note.module_name = saved.module_name.clone();
+        Ok((note, result))
     }
 
     pub fn move_note_to_module(
@@ -528,7 +726,10 @@ impl Storage {
         )?;
         note.module_name = target_module_name.trim().to_string();
         note.module_code = target_module_code;
-        let index = self.publish(Some(index), &note, None)?;
+        let index = self.publish(Some(index), &note, None, None)?;
+        let saved = index.notes.last().context("Missing moved summary")?;
+        note.module_code = saved.module_code.clone();
+        note.module_name = saved.module_name.clone();
         Ok((note, index))
     }
 
@@ -539,8 +740,26 @@ impl Storage {
         }
         let _lock = self.lock()?;
         let index = self.writable()?.context("Missing library index")?;
+        anyhow::ensure!(
+            index.modules.iter().any(|m| m.id == module_id),
+            "Folder no longer exists"
+        );
         self.publish_rename(index, module_id, new_name)
     }
+}
+
+pub const SAMPLE_TRANSCRIPT: &str =
+    "Built-in sample lecture note showcasing LectureRight's custom GPUI renderer.";
+
+fn unused_id(index: &LibraryIndex, name: &str) -> String {
+    let base = slugify(name);
+    let mut id = base.clone();
+    let mut i = 2;
+    while index.modules.iter().any(|m| slugify(&m.id) == id) {
+        id = format!("{base}-{i}");
+        i += 1;
+    }
+    id
 }
 
 fn ensure_module(index: &mut LibraryIndex, code: Option<&str>, name: &str) -> String {
@@ -549,23 +768,22 @@ fn ensure_module(index: &mut LibraryIndex, code: Option<&str>, name: &str) -> St
     } else {
         name.trim()
     };
-    if let Some(code) = code {
-        if let Some(existing) = index
+    if let Some(code) = code
+        && let Some(existing) = index
             .modules
             .iter()
             .find(|m| m.code.as_deref().map(|c| c.eq_ignore_ascii_case(code)) == Some(true))
-        {
-            return existing.id.clone();
-        }
+    {
+        return existing.id.clone();
     }
     if let Some(existing) = index
         .modules
         .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(clean_name))
+        .find(|m| code.is_none() && m.code.is_none() && m.name.eq_ignore_ascii_case(clean_name))
     {
         return existing.id.clone();
     }
-    let id = slugify(code.unwrap_or(clean_name));
+    let id = unused_id(index, code.unwrap_or(clean_name));
     index.modules.push(ModuleFolder {
         id: id.clone(),
         code: code.map(ToString::to_string),
@@ -587,6 +805,10 @@ fn build_note_summary(note: &StudyNote, module_id: &str) -> NoteSummary {
         module_name: note.module_name.clone(),
         lecture_date: note.lecture_date.clone(),
         duration_minutes: note.duration_minutes,
+        panopto_host: match &note.source {
+            NoteSource::Panopto { host, .. } => crate::panopto::canonical_host(host).ok(),
+            _ => None,
+        },
         panopto_session_id,
         generated_at: note.generated_at.clone(),
         section_headings: note
@@ -621,6 +843,17 @@ pub fn slugify(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_releases_even_while_a_duplicate_descriptor_is_alive() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::at_root(root.path().into()).unwrap();
+        let guard = storage.lock().unwrap();
+        let _duplicate = guard.0.try_clone().unwrap();
+        assert!(storage.lock().is_err());
+        drop(guard);
+        assert!(storage.lock().is_ok());
+    }
 
     #[test]
     fn completion_survives_library_updates_and_can_be_cleared() {

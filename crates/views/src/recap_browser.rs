@@ -1,6 +1,6 @@
 //! Panopto ReCap Lecture Browser workspace:
 //! Newcastle University SSO onboarding, searchable/filterable lecture Cards,
-//! and one-click Hydrogen High "Generate Notes" with live progress.
+//! and one-click "Generate Notes" with live progress.
 
 use gpui::{
     App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
@@ -22,8 +22,20 @@ pub fn render_recap_browser(
     let st = app_state.read(cx);
 
     let auth = st.auth.clone();
-    let host = st.settings.panopto_host.clone();
-    let model = st.settings.agy_model.clone();
+    let host = st
+        .session
+        .as_ref()
+        .map(|s| s.host.clone())
+        .unwrap_or_else(|| st.settings.panopto_host.clone());
+    let model = if st.settings.agent_model.is_empty() {
+        st.settings.agent.label().to_owned()
+    } else {
+        format!(
+            "{} · {}",
+            st.settings.agent.label(),
+            st.settings.agent_model
+        )
+    };
     let loading = st.recap_loading;
     let error = st.recap_error.clone();
     let folders = st.recap_folders.clone();
@@ -38,6 +50,7 @@ pub fn render_recap_browser(
             g.stage.label().to_string(),
             g.stage.progress(),
             g.session_id.clone(),
+            g.job_id.clone(),
         )
     });
 
@@ -45,6 +58,9 @@ pub fn render_recap_browser(
         let signing_in = matches!(auth, AuthStatus::SigningIn);
         let st_sso = app_state.clone();
         let st_cookie = app_state.clone();
+        let retry = app_state.clone();
+        let stop = app_state.clone();
+        let allow_retry = error.is_some() && !signing_in;
 
         return div()
             .size_full()
@@ -90,10 +106,30 @@ pub fn render_recap_browser(
                                     .line_height(relative(1.5))
                                     .text_color(theme.muted_foreground)
                                     .child(format!(
-                                        "Connect to {host} to browse your recorded lectures, transcribe lecture audio locally, and distil exam-ready study notes using your local Antigravity CLI."
+                                        "Connect to {host} to browse your recorded lectures, transcribe lecture audio locally, and distil exam-ready study notes using your selected local CLI agent."
                                     )),
                             ),
                     )
+                    .when(allow_retry, |d| {
+                        d.child(
+                            Button::new("retry-session")
+                                .secondary()
+                                .label("Retry saved session")
+                                .on_click(move |_, _, cx| {
+                                    retry.update(cx, |s, cx| s.retry_saved_session(cx))
+                                }),
+                        )
+                    })
+                    .when(signing_in || allow_retry, |d| {
+                        d.child(
+                            Button::new("cancel-session")
+                                .ghost()
+                                .label("Disconnect and forget session")
+                                .on_click(move |_, _, cx| {
+                                    stop.update(cx, |s, cx| s.sign_out(cx))
+                                }),
+                        )
+                    })
                     .when_some(error, |d, err| {
                         d.child(
                             div()
@@ -118,7 +154,7 @@ pub fn render_recap_browser(
                                     .large()
                                     .icon(Icon::ExternalLink)
                                     .label(if signing_in {
-                                        "Waiting for ReCap SSO window…"
+                                        "Checking ReCap sign-in…"
                                     } else {
                                         "Sign in with Newcastle ReCap"
                                     })
@@ -151,7 +187,7 @@ pub fn render_recap_browser(
                         div()
                             .text_step(Text::Tiny, theme.font_size)
                             .text_color(theme.muted_foreground)
-                            .child("Session cookies are stored locally with 0600 permissions and never leave your machine."),
+                            .child("Cookies are stored privately on this device and sent to your ReCap host."),
                     ),
             );
     }
@@ -173,11 +209,34 @@ pub fn render_recap_browser(
         folder_labels.push(SharedString::from(short));
         folder_ids.push(Some(f.id.clone()));
     }
+    // Keep the selected overflow folder represented in the segmented control.
+    if let Some(selected) = folders
+        .iter()
+        .skip(8)
+        .find(|f| Some(&f.id) == folder_filter.as_ref())
+    {
+        folder_labels.pop();
+        folder_ids.pop();
+        folder_labels.push(SharedString::from(
+            selected
+                .module_code
+                .clone()
+                .unwrap_or_else(|| selected.display_name.clone()),
+        ));
+        folder_ids.push(Some(selected.id.clone()));
+    }
     let chosen_tab = folder_ids
         .iter()
         .position(|id| id == &folder_filter)
         .unwrap_or(0);
     let st_filter = app_state.clone();
+    let overflow = app_state.clone();
+    let overflow_title = folders
+        .iter()
+        .skip(8)
+        .find(|f| Some(&f.id) == folder_filter.as_ref())
+        .map(|f| f.display_name.clone())
+        .unwrap_or_else(|| "More modules…".into());
 
     let mut list_col = div()
         .w_full()
@@ -251,7 +310,7 @@ pub fn render_recap_browser(
         )
         .when_some(
             generation_banner.clone(),
-            |d, (title, module, stage, prog, _)| {
+            |d, (title, module, stage, prog, _, job_id)| {
                 d.child(
                     div()
                         .w_full()
@@ -295,7 +354,9 @@ pub fn render_recap_browser(
                                         .small()
                                         .label("Cancel")
                                         .on_click(move |_, _, cx| {
-                                            st_cancel.update(cx, |s, cx| s.cancel_generation(cx));
+                                            st_cancel.update(cx, |s, cx| {
+                                                s.cancel_generation(&job_id, cx)
+                                            });
                                         }),
                                 ),
                         )
@@ -343,6 +404,17 @@ pub fn render_recap_browser(
                             st_search.update(cx, |s, cx| s.set_recap_search(q, cx));
                         }),
                 )
+                .when(folders.len() > 8, |d| {
+                    d.child(
+                        Button::new("overflow-modules")
+                            .outline()
+                            .small()
+                            .label(overflow_title)
+                            .on_click(move |_, _, cx| {
+                                overflow.update(cx, |s, cx| s.open_modal(ActiveModal::Folders, cx))
+                            }),
+                    )
+                })
                 .when(folder_labels.len() > 1, |d| {
                     let ids_clone = folder_ids.clone();
                     d.child(TabBar::segmented(
@@ -395,7 +467,8 @@ pub fn render_recap_browser(
         let any_generating = generation_banner.is_some();
 
         for lec in lectures {
-            let existing = library.find_note_by_session(&lec.id).cloned();
+            let existing = library.find_note_by_session(&host, &lec.id).cloned();
+            let progress = lectureright_core::storage::session_key(&host, &lec.id);
             let is_this_gen = active_gen_session.as_deref() == Some(lec.id.as_str());
             let mut meta_parts = Vec::new();
             if let Some(date) = &lec.start_time {
@@ -463,30 +536,37 @@ pub fn render_recap_browser(
 
             list_col = list_col.child(
                 Card::new(SharedString::from(format!("lec-{}", lec.id)), lec.title)
-                    .when(
-                        library.completed.contains(&format!("session:{}", lec.id)),
-                        |card| {
-                            card.bg(theme.status_success.opacity(0.12))
-                                .border_color(theme.status_success.opacity(0.35))
-                        },
-                    )
+                    .when(library.completed.contains(&progress), |card| {
+                        card.bg(theme.status_success.opacity(0.12))
+                            .border_color(theme.status_success.opacity(0.35))
+                    })
                     .meta(meta_parts.join(" · "))
                     .trailing(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(crate::completion_button(
-                                app_state,
-                                format!("session:{}", lec.id),
-                                cx,
-                            ))
+                            .child(crate::completion_button(app_state, progress, cx))
                             .child(trailing),
                     ),
             );
         }
     }
 
+    if st.next_page.is_some() {
+        let more = app_state.clone();
+        list_col = list_col.child(
+            Button::new("load-more")
+                .secondary()
+                .label(if loading {
+                    "Loading…"
+                } else {
+                    "Load more lectures"
+                })
+                .disabled(loading)
+                .on_click(move |_, _, cx| more.update(cx, |s, cx| s.load_more(cx))),
+        );
+    }
     list_col = list_col.child(div().h(px(40.0)));
 
     div().size_full().bg(theme.background).child(

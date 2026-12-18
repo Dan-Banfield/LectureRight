@@ -1,7 +1,6 @@
-//! Local Antigravity CLI (`agy`) runner for Hydrogen High study-note distillation.
+//! Local CLI agent runners for structured study-note distillation.
 
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::{path::Path, time::Duration};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -9,6 +8,7 @@ use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::agents::{AgentKind, LocalAgent, codex_model_and_effort};
 use crate::note::{
     CURRENT_SCHEMA_VERSION, GeneratedNotePayload, NoteSource, StudyNote, study_note_json_schema,
 };
@@ -29,41 +29,36 @@ pub struct GenerationRequest {
 
 #[derive(Debug, Error)]
 pub enum GeneratorError {
-    #[error("Antigravity CLI (`{binary}`) could not be started: {reason}")]
+    #[error("CLI agent (`{binary}`) could not be started: {reason}")]
     SpawnFailed { binary: String, reason: String },
     #[error("Note generation was cancelled")]
     Cancelled,
-    #[error("Antigravity CLI failed (exit {code:?}): {stderr}")]
+    #[error("Note generation timed out, including any repair attempt")]
+    Timeout,
+    #[error("The response exceeded the 120,000-byte repair limit. No partial repair was saved.")]
+    RepairTooLarge,
+    #[error("CLI agent failed (exit {code:?}): {stderr}")]
     ProcessFailed { code: Option<i32>, stderr: String },
-    #[error("Could not parse structured StudyNote JSON from agy output: {0}")]
+    #[error("Could not parse structured StudyNote JSON from agent output: {0}")]
     InvalidOutput(String),
 }
 
-/// Maximum byte length of the transcript embedded in the prompt so the full
-/// `--print` argument stays safely below Linux's 128 KiB `MAX_ARG_STRLEN` limit.
+// Content budgets are independent of the transport. Keep the full source on disk.
 const MAX_TRANSCRIPT_BYTES: usize = 110_000;
+const MAX_PROMPT_BYTES: usize = 120_000;
+const GENERATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+fn prefix(text: &str, limit: usize) -> &str {
+    &text[..text.floor_char_boundary(limit.min(text.len()))]
+}
 
-/// Maximum byte length of any prompt passed to `agy --print` (below 128 KiB `MAX_ARG_STRLEN`).
-const MAX_ARGV_PROMPT_BYTES: usize = 120_000;
-
-/// Build the anti-waffle, exam-complete distillation prompt passed to `agy --print`.
 pub fn build_distillation_prompt(req: &GenerationRequest) -> String {
-    let transcript = if req.transcript_text.len() > MAX_TRANSCRIPT_BYTES {
-        let mut end = MAX_TRANSCRIPT_BYTES;
-        while !req.transcript_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!(
-            "{}\n\n[Transcript truncated at {MAX_TRANSCRIPT_BYTES} bytes for CLI argument limit]",
-            &req.transcript_text[..end]
-        )
-    } else {
-        req.transcript_text.clone()
-    };
+    prompt_with_source_offset(req).0
+}
 
-    format!(
+fn prompt_with_source_offset(req: &GenerationRequest) -> (String, usize) {
+    let mut prompt = format!(
         r#"You are LectureRight, an expert university STEM & Computer Science academic note-maker.
-Distil the raw lecture transcript below into bite-sized, crystal-clear, yet 100% exam-complete study notes matching the provided JSON Schema.
+Distil the raw lecture transcript below into bite-sized, crystal-clear, accurate study notes covering the supplied excerpt matching the provided JSON Schema.
 
 STRICT QUALITY RULES:
 1. REMOVE ALL WAFFLE: Cut anecdotes, greetings, microphone checks, assignment deadline admin, housekeeping, jokes, filler words, and verbal repetition.
@@ -93,13 +88,15 @@ LECTURE METADATA:
 
 RAW LECTURE TRANSCRIPT:
 ---
-{transcript}
----"#,
+"#,
         title = req.lecture_title,
         module = req.module_name,
         date = req.lecture_date.as_deref().unwrap_or("Unknown"),
-        transcript = transcript,
-    )
+    );
+    let offset = prompt.len();
+    prompt.push_str(prefix(&req.transcript_text, MAX_TRANSCRIPT_BYTES));
+    prompt.push_str("\n---");
+    (prompt, offset)
 }
 
 /// Invoke the local `agy` CLI with Hydrogen High (`gemini-4-hydrogen-high`) and `--json-schema`.
@@ -107,42 +104,111 @@ pub async fn generate_study_note(
     agy_binary: &str,
     model: &str,
     request: &GenerationRequest,
-    mut cancel_rx: Option<oneshot::Receiver<()>>,
+    cancel_rx: Option<oneshot::Receiver<()>>,
 ) -> Result<StudyNote, GeneratorError> {
-    let schema_path = write_temp_schema_file()?;
-    let prompt = build_distillation_prompt(request);
-
-    let first_attempt =
-        run_agy_once(agy_binary, model, &schema_path, &prompt, &mut cancel_rx).await;
-
-    let payload = match first_attempt {
-        Ok(raw) => match parse_generated_payload(&raw) {
-            Ok(p) => p,
-            Err(first_err) => {
-                // One automatic repair pass if the CLI returned malformed JSON.
-                let repair_prompt = format!(
-                    "The previous output could not be parsed as valid LectureRight StudyNote JSON ({first_err}).\n\
-                     Repair it into a SINGLE valid JSON object strictly conforming to the JSON Schema with no extra text.\n\n\
-                     PREVIOUS OUTPUT:\n{raw}"
-                );
-                let repaired = run_agy_once(
-                    agy_binary,
-                    model,
-                    &schema_path,
-                    &repair_prompt,
-                    &mut cancel_rx,
-                )
-                .await?;
-                parse_generated_payload(&repaired)?
-            }
+    generate_with_agent(
+        &LocalAgent {
+            kind: AgentKind::Antigravity,
+            binary: agy_binary.into(),
         },
-        Err(e) => {
-            let _ = std::fs::remove_file(&schema_path);
-            return Err(e);
+        model,
+        request,
+        cancel_rx,
+    )
+    .await
+}
+
+pub async fn generate_with_agent(
+    agent: &LocalAgent,
+    model: &str,
+    request: &GenerationRequest,
+    cancel_rx: Option<oneshot::Receiver<()>>,
+) -> Result<StudyNote, GeneratorError> {
+    generate_with_timeout(agent, model, request, cancel_rx, GENERATION_TIMEOUT).await
+}
+
+async fn generate_with_timeout(
+    agent: &LocalAgent,
+    model: &str,
+    request: &GenerationRequest,
+    mut cancel_rx: Option<oneshot::Receiver<()>>,
+    limit: Duration,
+) -> Result<StudyNote, GeneratorError> {
+    let work = tokio::time::timeout(limit, generate(agent, model, request));
+    let result = if let Some(ref mut rx) = cancel_rx {
+        tokio::select! {biased;
+            _=rx=>return Err(GeneratorError::Cancelled),
+            result=work=>result
+        }
+    } else {
+        work.await
+    };
+    result.map_err(|_| GeneratorError::Timeout)?
+}
+
+async fn generate(
+    agent: &LocalAgent,
+    model: &str,
+    request: &GenerationRequest,
+) -> Result<StudyNote, GeneratorError> {
+    let schema = tempfile::Builder::new()
+        .prefix("lectureright-schema-")
+        .suffix(".json")
+        .tempfile()
+        .map_err(|e| GeneratorError::SpawnFailed {
+            binary: "schema".into(),
+            reason: e.to_string(),
+        })?;
+    let mut spec = study_note_json_schema();
+    if agent.kind == AgentKind::Codex {
+        require_all_properties(&mut spec);
+    }
+    serde_json::to_writer(schema.as_file(), &spec)
+        .map_err(|e| GeneratorError::InvalidOutput(e.to_string()))?;
+    // Agents without native structured output receive the schema within the stdin budget.
+    let schema_prompt = match agent.kind {
+        AgentKind::Gemini | AgentKind::Pi | AgentKind::OpenCode => {
+            format!("Return one JSON object matching this JSON Schema:\n{spec}\n\n")
+        }
+        _ => String::new(),
+    };
+    let prompt_budget = MAX_PROMPT_BYTES - schema_prompt.len();
+    let (full, metadata_len) = prompt_with_source_offset(request);
+    let prompt = prefix(&full, prompt_budget);
+    let partial_coverage =
+        request.transcript_text.len() > MAX_TRANSCRIPT_BYTES || prompt.len() != full.len();
+    if prompt.len() <= metadata_len || request.transcript_text.trim().is_empty() {
+        return Err(GeneratorError::InvalidOutput(
+            "No transcript text fits within the 120,000-byte prompt limit. Nothing was submitted."
+                .into(),
+        ));
+    }
+    let raw = run_agent_once(
+        agent,
+        model,
+        schema.path(),
+        &format!("{schema_prompt}{prompt}"),
+    )
+    .await?;
+    let payload = match checked_payload(&raw) {
+        Ok(p) => p,
+        Err(_) => {
+            let repair = format!(
+                "Repair this previous response into a single valid StudyNote JSON object matching the schema. Return only JSON.\nPREVIOUS OUTPUT:\n{raw}"
+            );
+            if repair.len() > prompt_budget {
+                return Err(GeneratorError::RepairTooLarge);
+            }
+            let repaired = run_agent_once(
+                agent,
+                model,
+                schema.path(),
+                &format!("{schema_prompt}{repair}"),
+            )
+            .await?;
+            checked_payload(&repaired)?
         }
     };
-
-    let _ = std::fs::remove_file(&schema_path);
 
     let id = uuid::Uuid::new_v4().to_string();
     let title = if payload.title.trim().is_empty() {
@@ -159,6 +225,7 @@ pub async fn generate_study_note(
 
     Ok(StudyNote {
         schema_version: CURRENT_SCHEMA_VERSION,
+        partial_coverage,
         id,
         title,
         module_code,
@@ -167,7 +234,11 @@ pub async fn generate_study_note(
         duration_minutes: request.duration_minutes,
         source: request.source.clone(),
         generated_at: chrono::Utc::now().to_rfc3339(),
-        model: model.to_string(),
+        model: if model.is_empty() {
+            format!("{} (CLI default)", agent.kind.label())
+        } else {
+            model.to_owned()
+        },
         tldr: payload.tldr,
         key_takeaways: payload.key_takeaways,
         sections: payload.sections,
@@ -176,90 +247,313 @@ pub async fn generate_study_note(
     })
 }
 
-fn write_temp_schema_file() -> Result<PathBuf, GeneratorError> {
-    let dir = std::env::temp_dir();
-    let path = dir.join(format!("lectureright-schema-{}.json", uuid::Uuid::new_v4()));
-    let schema = serde_json::to_string_pretty(&study_note_json_schema())
-        .map_err(|e| GeneratorError::InvalidOutput(e.to_string()))?;
-    std::fs::write(&path, schema).map_err(|e| GeneratorError::SpawnFailed {
-        binary: "schema".to_string(),
+fn checked_payload(raw: &str) -> Result<GeneratedNotePayload, GeneratorError> {
+    use crate::note::NoteBlock;
+    // The stream wrapper has already been removed. Enforce the provider's
+    // required fields here without changing Serde defaults for saved notes.
+    let clean = strip_code_fences(raw.trim());
+    let value: Value = serde_json::from_str(clean)
+        .map_err(|_| GeneratorError::InvalidOutput("Expected a JSON note".into()))?;
+    for field in ["key_takeaways", "glossary", "self_check"] {
+        if !value[field].is_array() {
+            return Err(GeneratorError::InvalidOutput(format!("Missing {field}")));
+        }
+    }
+    for section in value["sections"].as_array().into_iter().flatten() {
+        let blocks = section["blocks"]
+            .as_array()
+            .ok_or_else(|| GeneratorError::InvalidOutput("Missing section blocks".into()))?;
+        if blocks
+            .iter()
+            .any(|block| block["type"] == "diagram" && !block["kind"].is_string())
+        {
+            return Err(GeneratorError::InvalidOutput("Missing diagram kind".into()));
+        }
+    }
+    let note: GeneratedNotePayload = serde_json::from_value(value)
+        .map_err(|_| GeneratorError::InvalidOutput("Invalid section or block fields".into()))?;
+    let mut sections = std::collections::HashSet::new();
+    for section in &note.sections {
+        if section.id.is_empty() || !sections.insert(&section.id) {
+            return Err(GeneratorError::InvalidOutput(
+                "Missing or duplicate section ID".into(),
+            ));
+        }
+        for block in &section.blocks {
+            if let NoteBlock::Diagram { nodes, edges, .. } = block {
+                let ids: std::collections::HashSet<_> =
+                    nodes.iter().map(|n| n.id.as_str()).collect();
+                if ids.is_empty()
+                    || ids.contains("")
+                    || ids.len() != nodes.len()
+                    || edges
+                        .iter()
+                        .any(|e| !ids.contains(e.from.as_str()) || !ids.contains(e.to.as_str()))
+                {
+                    return Err(GeneratorError::InvalidOutput(
+                        "Invalid diagram nodes or edges".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(note)
+}
+
+// Codex structured output requires every declared object property to be required.
+// The existing schema already describes valid values for the optional fields.
+fn require_all_properties(schema: &mut Value) {
+    match schema {
+        Value::Object(obj) => {
+            if let Some(properties) = obj.get("properties").and_then(Value::as_object) {
+                let required: Vec<_> = properties.keys().cloned().collect();
+                obj.insert("required".into(), serde_json::json!(required));
+            }
+            for value in obj.values_mut() {
+                require_all_properties(value);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(require_all_properties),
+        _ => {}
+    }
+}
+
+async fn run_agent_once(
+    agent: &LocalAgent,
+    model: &str,
+    schema: &Path,
+    prompt: &str,
+) -> Result<String, GeneratorError> {
+    if agent.kind == AgentKind::Antigravity {
+        return run_agy_once(&agent.binary, model, schema, prompt).await;
+    }
+    let spawn_error = |e: std::io::Error| GeneratorError::SpawnFailed {
+        binary: agent.binary.clone(),
         reason: e.to_string(),
-    })?;
-    Ok(path)
+    };
+    let work_dir = tempfile::tempdir().map_err(spawn_error)?;
+    let mut cmd = Command::new(&agent.binary);
+    cmd.current_dir(work_dir.path()).env("NO_COLOR", "1");
+    match agent.kind {
+        AgentKind::Codex => {
+            cmd.args([
+                "--ask-for-approval",
+                "never",
+                "exec",
+                "--sandbox",
+                "read-only",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--json",
+                "--output-schema",
+            ])
+            .arg(schema);
+        }
+        AgentKind::Claude => {
+            let schema = std::fs::read_to_string(schema).map_err(spawn_error)?;
+            cmd.args([
+                "--print",
+                "--output-format",
+                "json",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "--json-schema",
+                &schema,
+            ]);
+        }
+        AgentKind::Gemini => {
+            cmd.args(["--output-format", "json", "--approval-mode", "plan"]);
+        }
+        AgentKind::Pi => {
+            cmd.args([
+                "--print",
+                "--no-session",
+                "--no-tools",
+                "--no-extensions",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+            ]);
+        }
+        AgentKind::OpenCode => {
+            cmd.args(["run", "--format", "json"])
+                .env("OPENCODE_CONFIG_CONTENT", r#"{"permission":{"*":"deny"}}"#);
+        }
+        AgentKind::Antigravity => unreachable!(),
+    }
+    let (model, effort) = if agent.kind == AgentKind::Codex {
+        codex_model_and_effort(model)
+    } else {
+        (model, None)
+    };
+    if !model.is_empty() {
+        cmd.args(["--model", model]);
+    }
+    if let Some(effort) = effort {
+        cmd.arg("--config")
+            .arg(format!("model_reasoning_effort={effort}"));
+    }
+    match agent.kind {
+        AgentKind::Codex => {
+            cmd.arg("-");
+        }
+        AgentKind::Gemini => {
+            cmd.args(["--prompt", "Produce the requested study note as JSON."]);
+        }
+        AgentKind::OpenCode => {
+            cmd.arg("Produce the requested study note as JSON.");
+        }
+        _ => {}
+    }
+    let (status, out) = crate::process::run(&mut cmd, prompt.as_bytes(), true)
+        .await
+        .map_err(spawn_error)?;
+    if !status.success() {
+        return Err(GeneratorError::ProcessFailed {
+            code: status.code(),
+            stderr: format!(
+                "Check {} sign-in, model availability and CLI version.",
+                agent.kind.label()
+            ),
+        });
+    }
+    agent_result(agent.kind, &out)
+}
+
+fn agent_result(kind: AgentKind, out: &[u8]) -> Result<String, GeneratorError> {
+    let invalid =
+        || GeneratorError::InvalidOutput(format!("Missing final {} response", kind.label()));
+    let failed = || GeneratorError::ProcessFailed {
+        code: None,
+        stderr: format!("The {} turn did not succeed.", kind.label()),
+    };
+    match kind {
+        AgentKind::Antigravity => final_result(out),
+        AgentKind::Pi => String::from_utf8(out.to_vec()).map_err(|_| invalid()),
+        AgentKind::Claude | AgentKind::Gemini => {
+            let value: Value = serde_json::from_slice(out).map_err(|_| invalid())?;
+            if value["is_error"] == true || !value["error"].is_null() {
+                return Err(failed());
+            }
+            if let Some(output) = value["structured_output"].as_object() {
+                return Ok(Value::Object(output.clone()).to_string());
+            }
+            value[if kind == AgentKind::Claude {
+                "result"
+            } else {
+                "response"
+            }]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(invalid)
+        }
+        AgentKind::Codex | AgentKind::OpenCode => {
+            let mut result = String::new();
+            let mut completed = false;
+            for line in out
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+            {
+                let event: Value = serde_json::from_slice(line).map_err(|_| invalid())?;
+                match event["type"].as_str() {
+                    Some("error" | "turn.failed") => return Err(failed()),
+                    Some("item.completed")
+                        if kind == AgentKind::Codex && event["item"]["type"] == "agent_message" =>
+                    {
+                        result = event["item"]["text"]
+                            .as_str()
+                            .ok_or_else(invalid)?
+                            .to_owned();
+                    }
+                    Some("turn.completed") if kind == AgentKind::Codex => completed = true,
+                    Some("text") if kind == AgentKind::OpenCode => {
+                        result.push_str(event["part"]["text"].as_str().ok_or_else(invalid)?);
+                    }
+                    _ => {}
+                }
+            }
+            if result.trim().is_empty() || (kind == AgentKind::Codex && !completed) {
+                return Err(invalid());
+            }
+            Ok(result)
+        }
+    }
 }
 
 async fn run_agy_once(
-    agy_binary: &str,
+    binary: &str,
     model: &str,
-    schema_path: &PathBuf,
+    schema: &Path,
     prompt: &str,
-    cancel_rx: &mut Option<oneshot::Receiver<()>>,
 ) -> Result<String, GeneratorError> {
-    let bounded_prompt = if prompt.len() > MAX_ARGV_PROMPT_BYTES {
-        let mut end = MAX_ARGV_PROMPT_BYTES;
-        while !prompt.is_char_boundary(end) {
-            end -= 1;
-        }
-        &prompt[..end]
-    } else {
-        prompt
-    };
-
-    let mut cmd = Command::new(agy_binary);
-    cmd.current_dir(std::env::temp_dir())
-        .arg("--model")
-        .arg(model)
-        .arg("--disable-slash-commands")
-        .arg("--output-format")
-        .arg("json")
-        .arg("--json-schema")
-        .arg(schema_path)
-        .arg("--print")
-        .arg(bounded_prompt)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = cmd.spawn().map_err(|e| GeneratorError::SpawnFailed {
-        binary: agy_binary.to_string(),
-        reason: e.to_string(),
-    })?;
-
-    let output = if let Some(rx) = cancel_rx.take() {
-        tokio::select! {
-            res = child.wait_with_output() => {
-                res.map_err(|e| GeneratorError::SpawnFailed {
-                    binary: agy_binary.to_string(),
-                    reason: e.to_string(),
-                })?
-            }
-            _ = rx => {
-                // `child` is dropped with `kill_on_drop(true)`
-                return Err(GeneratorError::Cancelled);
-            }
-        }
-    } else {
-        child
-            .wait_with_output()
-            .await
-            .map_err(|e| GeneratorError::SpawnFailed {
-                binary: agy_binary.to_string(),
-                reason: e.to_string(),
-            })?
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(std::env::temp_dir());
+    if !model.is_empty() {
+        cmd.args(["--model", model]);
+    }
+    cmd.args([
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--json-schema",
+    ])
+    .arg(schema);
+    let mut input = serde_json::json!({"event":"user","message":{"content":prompt}}).to_string();
+    input.push('\n');
+    let (status, out) = crate::process::run(&mut cmd, input.as_bytes(), true)
+        .await
+        .map_err(|e| GeneratorError::SpawnFailed {
+            binary: binary.into(),
+            reason: e.to_string(),
+        })?;
+    // Never log stderr, trace events or an echoed input from a failed turn.
+    if !status.success() {
         return Err(GeneratorError::ProcessFailed {
-            code: output.status.code(),
-            stderr: detail,
+            code: status.code(),
+            stderr: "Check agy sign-in and stream-json support.".into(),
         });
     }
+    final_result(&out)
+}
 
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+fn final_result(out: &[u8]) -> Result<String, GeneratorError> {
+    let mut result = None;
+    for line in out
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+    {
+        let event: Value = serde_json::from_slice(line)
+            .map_err(|_| GeneratorError::InvalidOutput("Expected agy stream-json events".into()))?;
+        if event["event"] == "error"
+            || event["event"] == "result" && event["result"]["status"] != "SUCCESS"
+        {
+            return Err(GeneratorError::ProcessFailed {
+                code: None,
+                stderr: "The agy turn did not succeed.".into(),
+            });
+        }
+        if event["event"] == "result" {
+            if result.is_some() {
+                return Err(GeneratorError::InvalidOutput("Multiple agy results".into()));
+            }
+            let r = &event["result"];
+            let payload = if !r["structured_output"].is_null() {
+                &r["structured_output"]
+            } else {
+                &r["response"]
+            };
+            result = Some(match payload {
+                Value::String(text) => text.clone(),
+                Value::Object(_) => payload.to_string(),
+                _ => return Err(GeneratorError::InvalidOutput("Missing agy response".into())),
+            });
+        }
+    }
+    result.ok_or_else(|| GeneratorError::InvalidOutput("Missing final agy result".into()))
 }
 
 /// Unwrap `agy --output-format json` envelope (or direct/fenced JSON) into `GeneratedNotePayload`.
@@ -330,6 +624,52 @@ fn extract_outermost_json_object(s: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn timeout_is_distinct_and_cleans_up_schema() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("hung");
+        let marker = dir.path().join("schema");
+        std::fs::write(&exe,format!("#!/bin/sh\nfor arg; do last=$arg; done\nprintf %s \"$last\" > '{}'\nexec sleep 60\n",marker.display())).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let request = GenerationRequest {
+            lecture_title: "Test".into(),
+            module_code: None,
+            module_name: "Test".into(),
+            lecture_date: None,
+            duration_minutes: None,
+            source: NoteSource::Sample,
+            transcript_text: "fixture".into(),
+        };
+        let result = generate_with_timeout(
+            &LocalAgent {
+                kind: AgentKind::Antigravity,
+                binary: exe.to_str().unwrap().into(),
+            },
+            "fixture",
+            &request,
+            None,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(matches!(result, Err(GeneratorError::Timeout)));
+        let path = std::fs::read_to_string(marker).unwrap();
+        assert!(path.ends_with(".json") && !Path::new(&path).exists());
+    }
+
+    #[test]
+    fn rejects_broken_diagram_references_before_persistence() {
+        let mut note = serde_json::json!({"title":"Test","key_takeaways":[],"tldr":"x","glossary":[],"self_check":[],"sections":[{"id":"s","heading":"Flow","blocks":[{"type":"diagram","kind":"flowchart","nodes":[{"id":"a","label":"A"}],"edges":[{"from":"a","to":"missing"}]}]}]});
+        assert!(checked_payload(&note.to_string()).is_err());
+        note["sections"][0]["blocks"][0]["edges"][0]["to"] = "a".into();
+        assert!(checked_payload(&note.to_string()).is_ok());
+        note["sections"][0]["blocks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("kind");
+        assert!(checked_payload(&note.to_string()).is_err());
+    }
 
     #[test]
     fn parses_direct_and_enveloped_agy_json() {

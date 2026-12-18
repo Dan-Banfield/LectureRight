@@ -42,23 +42,42 @@ struct AuthOutput {
     cookies: Vec<CapturedCookie>,
 }
 
-fn sanitize_host(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    trimmed
-        .split('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("recap.cloud.panopto.eu")
-        .to_string()
+#[path = "../../core/src/origin.rs"]
+mod origin;
+fn complete_origin(uri: &str, host: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some(host)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && !url
+                .path()
+                .to_ascii_lowercase()
+                .contains("/pages/auth/login")
+    })
+}
+
+#[test]
+fn sso_must_return_to_tenant() {
+    for uri in [
+        "https://identity.test/?next=recap.test",
+        "https://recap.test.evil.com/",
+        "http://recap.test/",
+        "https://recap.test:123/",
+        "https://recap.test/Panopto/Pages/Auth/Login.aspx",
+    ] {
+        assert!(!complete_origin(uri, "recap.test"));
+    }
+    assert!(complete_origin(
+        "https://recap.test/Panopto/Pages/Home.aspx",
+        "recap.test"
+    ));
 }
 
 fn main() {
     let args = Args::parse();
-    let host = sanitize_host(&args.host);
+    let host = origin::canonical_host(&args.host).unwrap_or_else(|_| process::exit(1));
     let home_url = format!("https://{host}/Panopto/Pages/Home.aspx");
 
     if let Err(err) = gtk::init() {
@@ -129,71 +148,69 @@ fn main() {
             .unwrap_or_default();
 
         // Wait until redirected back to Panopto after university SSO/MFA (and off Auth/Login).
-        let on_panopto_host = current_uri
-            .to_ascii_lowercase()
-            .contains(&host_poll.to_ascii_lowercase());
-        let on_login_screen = current_uri
-            .to_ascii_lowercase()
-            .contains("/pages/auth/login");
-
-        if on_panopto_host && !on_login_screen {
-            if let Some(cookie_mgr) = context_poll.cookie_manager() {
-                let completed_cb = completed_poll.clone();
-                let window_cb = window_poll.clone();
-                let host_cb = host_poll.clone();
-                cookie_mgr.cookies(
-                    &home_url_poll,
-                    Option::<&webkit2gtk::gio::Cancellable>::None,
-                    move |result| {
-                        if *completed_cb.borrow() {
-                            return;
-                        }
-                        if let Ok(mut raw_cookies) = result {
-                            let mut captured = Vec::new();
-                            let mut has_aspxauth = false;
-                            for c in &mut raw_cookies {
-                                let name = c.name().map(|s| s.to_string()).unwrap_or_default();
-                                let value = c.value().map(|s| s.to_string()).unwrap_or_default();
-                                if name.is_empty() || value.is_empty() {
-                                    continue;
-                                }
-                                if name.eq_ignore_ascii_case(".ASPXAUTH") {
-                                    has_aspxauth = true;
-                                }
-                                captured.push(CapturedCookie {
-                                    name,
-                                    value,
-                                    domain: c.domain().map(|s| s.to_string()).unwrap_or_default(),
-                                    path: c
-                                        .path()
-                                        .map(|s| s.to_string())
-                                        .unwrap_or_else(|| "/".to_string()),
-                                });
+        if complete_origin(&current_uri, &host_poll)
+            && let Some(cookie_mgr) = context_poll.cookie_manager()
+        {
+            let view_cb = webview_poll.clone();
+            let completed_cb = completed_poll.clone();
+            let window_cb = window_poll.clone();
+            let host_cb = host_poll.clone();
+            cookie_mgr.cookies(
+                &home_url_poll,
+                Option::<&webkit2gtk::gio::Cancellable>::None,
+                move |result| {
+                    if *completed_cb.borrow()
+                        || !view_cb
+                            .uri()
+                            .is_some_and(|uri| complete_origin(&uri, &host_cb))
+                    {
+                        return;
+                    }
+                    if let Ok(mut raw_cookies) = result {
+                        let mut captured = Vec::new();
+                        let mut has_aspxauth = false;
+                        for c in &mut raw_cookies {
+                            let name = c.name().map(|s| s.to_string()).unwrap_or_default();
+                            let value = c.value().map(|s| s.to_string()).unwrap_or_default();
+                            if name.is_empty() || value.is_empty() {
+                                continue;
                             }
-
-                            if has_aspxauth {
-                                *completed_cb.borrow_mut() = true;
-                                let cookie_header = captured
-                                    .iter()
-                                    .map(|c| format!("{}={}", c.name, c.value))
-                                    .collect::<Vec<_>>()
-                                    .join("; ");
-                                let payload = AuthOutput {
-                                    host: host_cb,
-                                    cookie_header,
-                                    cookies: captured,
-                                };
-                                if let Ok(json) = serde_json::to_string(&payload) {
-                                    println!("{json}");
-                                    let _ = std::io::stdout().flush();
-                                }
-                                window_cb.close();
-                                gtk::main_quit();
+                            if name.eq_ignore_ascii_case(".ASPXAUTH") {
+                                has_aspxauth = true;
                             }
+                            captured.push(CapturedCookie {
+                                name,
+                                value,
+                                domain: c.domain().map(|s| s.to_string()).unwrap_or_default(),
+                                path: c
+                                    .path()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "/".to_string()),
+                            });
                         }
-                    },
-                );
-            }
+
+                        if has_aspxauth {
+                            *completed_cb.borrow_mut() = true;
+                            let cookie_header = captured
+                                .iter()
+                                .map(|c| format!("{}={}", c.name, c.value))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let payload = AuthOutput {
+                                host: host_cb,
+                                cookie_header,
+                                cookies: captured,
+                            };
+                            if let Ok(json) = serde_json::to_string(&payload) {
+                                println!("{json}");
+                                let _ = std::io::stdout().flush();
+                            }
+                            window_cb.close();
+                            gtk::main_quit();
+                        }
+                    }
+                },
+            );
         }
 
         glib::ControlFlow::Continue

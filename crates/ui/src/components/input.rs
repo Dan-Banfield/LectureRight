@@ -32,6 +32,11 @@ impl TextInputState {
         }
     }
 
+    pub fn tab_stop(mut self) -> Self {
+        self.focus_handle = self.focus_handle.tab_stop(true);
+        self
+    }
+
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
         self
@@ -102,16 +107,16 @@ impl TextInputState {
         if ctrl {
             match ks.key.as_str() {
                 "v" => {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        if let Some(text) = item.text() {
-                            let sanitized = if self.multiline {
-                                text
-                            } else {
-                                text.replace(['\r', '\n'], " ")
-                            };
-                            self.insert_str(&sanitized);
-                            cx.notify();
-                        }
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        let sanitized = if self.multiline {
+                            text
+                        } else {
+                            text.replace(['\r', '\n'], " ")
+                        };
+                        self.insert_str(&sanitized);
+                        cx.notify();
                     }
                     return false;
                 }
@@ -385,10 +390,8 @@ impl RenderOnce for Input {
                 if let Some(ref on_change) = on_change {
                     on_change(&new_val, window, cx);
                 }
-                if submitted {
-                    if let Some(ref on_submit) = on_submit {
-                        on_submit(&new_val, window, cx);
-                    }
+                if submitted && let Some(ref on_submit) = on_submit {
+                    on_submit(&new_val, window, cx);
                 }
             })
             .when_some(self.leading_icon, |d, icon| {

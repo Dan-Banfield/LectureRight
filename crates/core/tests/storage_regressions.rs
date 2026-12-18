@@ -328,3 +328,165 @@ fn same_slug_move_retains_the_published_note() {
         "Original transcript"
     );
 }
+
+#[test]
+fn module_suffixes_and_existing_selection_preserve_identity() {
+    let (_dir, store, mut n) = library();
+    let mut ids = std::collections::HashSet::new();
+    for (i, name) in ["A+B", "A B", "数学", "机", "General", "A-B-2"]
+        .into_iter()
+        .enumerate()
+    {
+        n.id = format!("new{i}");
+        n.module_name = name.into();
+        n.module_code = None;
+        let index = store.save_note(&n, None).unwrap();
+        assert!(ids.insert(index.notes.last().unwrap().module_id.clone()));
+    }
+    store.rename_module("csc2032", "A B").unwrap();
+    let (note, _) = store.move_to_existing(&n.id, "csc2032").unwrap();
+    assert_eq!(note.module_code.as_deref(), Some("CSC2032"));
+    assert_eq!(note.module_name, "A B");
+    assert_eq!(note, store.load_note(&n.id).unwrap());
+}
+
+#[test]
+fn repair_splits_only_ambiguous_folders() {
+    let (dir, store, mut n) = library();
+    n.module_code = None;
+    n.module_name = "A+B".into();
+    n.id = "ab".into();
+    let index = store.save_note(&n, None).unwrap();
+    let mut json = serde_json::to_value(&index).unwrap();
+    json["modules"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id":"a-b","name":"A B","code":null}));
+    fs::write(
+        dir.path().join("library.json"),
+        serde_json::to_vec(&json).unwrap(),
+    )
+    .unwrap();
+    assert!(store.rename_module("a-b", "Wrong").is_err());
+    let result = store.repair_modules().unwrap();
+    let ids: std::collections::HashSet<_> = result.modules.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.contains("csc2032"));
+    assert_eq!(store.load_note("ab").unwrap(), n);
+}
+
+#[test]
+fn remote_notes_and_regeneration_are_scoped_and_conflict_checked() {
+    use lectureright_core::note::NoteSource;
+    let (_dir, store, mut n) = library();
+    for (id, host) in [
+        ("a", "first.test"),
+        ("b", "second.test"),
+        ("c", "first.test"),
+    ] {
+        n.id = id.into();
+        n.source = NoteSource::Panopto {
+            host: host.into(),
+            session_id: "same".into(),
+            folder_id: None,
+            viewer_url: None,
+        };
+        store.save_note(&n, Some("before")).unwrap();
+    }
+    let (_, index) = store.move_note_to_module("c", "Manual", None).unwrap();
+    let a = index.find_note_by_session("first.test", "same").unwrap();
+    let b = index.find_note_by_session("second.test", "same").unwrap();
+    assert_eq!(a.id, "c");
+    assert_eq!(b.id, "b");
+    let completed = store.set_completed(&a.completion_key(), true).unwrap();
+    assert!(!completed.completed.contains(&b.completion_key()));
+    n.id = "replacement".into();
+    n.title = "After".into();
+    // A second window has already created this lecture since the first lookup.
+    assert!(store.save_generated(n.clone(), "stale", None).is_err());
+    assert_eq!(store.load_library().unwrap(), completed);
+    let (updated, saved) = store.save_generated(n.clone(), "after", Some(a)).unwrap();
+    assert_eq!(saved.notes.len(), 4);
+    assert_eq!(updated.id, "c");
+    assert_eq!(updated.module_name, "Manual");
+    assert!(saved.completed.contains(&a.completion_key()));
+    assert_eq!(store.load_transcript("c").as_deref(), Some("after"));
+    assert_eq!(store.load_transcript("a").as_deref(), Some("before"));
+    let target = saved.find_note_by_session("first.test", "same").unwrap();
+    store.move_note_to_module("c", "New manual", None).unwrap();
+    assert!(
+        store
+            .save_generated(n.clone(), "stale", Some(target))
+            .is_err()
+    );
+    store.delete_note("c").unwrap();
+    assert!(store.save_generated(n, "stale", Some(target)).is_err());
+    assert!(store.load_note("c").is_err());
+}
+
+#[test]
+fn failed_account_changes_cannot_reactivate_previous_credentials() {
+    use lectureright_core::panopto::PanoptoSession;
+    for deleting in [false, true] {
+        let (dir, store, _) = library();
+        let session = PanoptoSession::from_cookie_header("a.test", ".ASPXAUTH=fixture");
+        store.save_session(&session).unwrap();
+        let file = dir.path().join("session.json");
+        let hidden = dir.path().join("old");
+        fs::rename(&file, &hidden).unwrap();
+        fs::create_dir(&file).unwrap();
+        let result = if deleting {
+            store.clear_session()
+        } else {
+            store.save_session(&PanoptoSession::from_cookie_header(
+                "b.test",
+                ".ASPXAUTH=fixture2",
+            ))
+        };
+        assert!(result.is_err());
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&hidden, &file).unwrap();
+        let reopened = Storage::at_root(dir.path().into()).unwrap();
+        assert!(reopened.load_session().is_none());
+        reopened.save_session(&session).unwrap();
+        assert!(reopened.load_session().is_some());
+    }
+}
+
+#[test]
+fn legacy_host_lookup_preserves_ambiguous_progress() {
+    use lectureright_core::note::NoteSource;
+    for ambiguous in [true, false] {
+        let (dir, store, mut note) = library();
+        for host in ["one.test", "two.test"]
+            .into_iter()
+            .take(if ambiguous { 2 } else { 1 })
+        {
+            note.source = NoteSource::Panopto {
+                host: host.into(),
+                session_id: "abc".into(),
+                viewer_url: None,
+                folder_id: None,
+            };
+            note.id = host.into();
+            store.save_note(&note, None).unwrap();
+        }
+        let path = dir.path().join("library.json");
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for n in raw["notes"].as_array_mut().unwrap() {
+            n.as_object_mut().unwrap().remove("panopto_host");
+        }
+        raw["completed"] = serde_json::json!(["session:abc", "session:unrelated"]);
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let index = store.load_library().unwrap();
+        let a = index.find_note_by_session("one.test", "abc").unwrap();
+        assert_eq!(index.completed.contains(&a.completion_key()), !ambiguous);
+        assert!(index.completed.contains("session:unrelated"));
+        if ambiguous {
+            store.delete_note("two.test").unwrap();
+            let index = store.load_library().unwrap();
+            assert!(index.completed.contains("unassigned:abc"));
+            assert!(!index.completed.contains(&a.completion_key()));
+        }
+    }
+}

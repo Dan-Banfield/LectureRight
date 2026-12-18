@@ -1,6 +1,6 @@
 # LectureRight — Verified remediation plan
 
-**Reviewed revision:** `8180b64` · **Source audit:** [AUDIT.md](AUDIT.md) · **Status:** Batches 0 and 1 complete · Batch 2 next
+**Reviewed revision:** `8180b64` · **Source audit:** [AUDIT.md](AUDIT.md) · **Status:** Batches 0–10 implemented · Offline checks passed · Live and distribution checks remain open
 
 ## Decision
 
@@ -8,7 +8,7 @@ Protect the existing library before changing how regeneration replaces notes. In
 
 No P0 was established. The reproducible storage failures are release blockers for use as a primary study-note library. The plan covers all 25 audit findings and six additional issues identified during independent review.
 
-## Evidence and limits
+## Original evidence and limits at `8180b64`
 
 The independent review inspected the relevant source paths, ran the locked offline workspace tests, built the core crate and exercised the compiled library against disposable storage. It did not use a real user library or credentials.
 
@@ -25,7 +25,7 @@ The independent review inspected the relevant source paths, ran the locked offli
 | Colliding module names | `A+B` and `A B` both received `a-b`. |
 | Installed `agy --help` | Structured stdin requires `stream-json` output; print timeout defaults to unlimited. Protocol compatibility was not tested. |
 
-Live SSO/MFA, authenticated pagination, paid AI generation, real transcription quality, graphical interaction, release performance, clean installation, advisory databases and font redistribution terms remain unverified. `cargo-audit` was unavailable. No clean Clippy result is claimed. Acceptance criteria below describe future tests, not results already obtained.
+The original review did not verify live integrations, transcription quality, graphical interaction, release performance, clean installation, advisories, fonts or a clean Clippy run. See Batches 2–10 for the subsequent results and remaining checks.
 
 ## Finding dispositions
 
@@ -72,9 +72,18 @@ Paths below are relative to `crates/<crate>/src/`, with line numbers from the re
 | NEW-05 | P2 | `core/storage.rs:233–240`, `views/reader/mod.rs:152–163`: the sample's placeholder sentence enables a potentially paid regeneration. Exclude it unless a real transcript is available. | 5 |
 | NEW-06 | P3 | `core/transcription.rs:22–45,105–125`: external Whisper receives title, module and glossary vocabulary in argv. Check private transport support without silently degrading transcription. | 6 |
 
-## Implementation order
+## Unified implementation and dependency order
 
-Start with **0 → 1**. Batch 4 can start after 0 in parallel with storage work. Batches 2 and 3 share the persistence safeguards from 1. Batch 5 requires safe replacement, module identity, job ownership and the host-key policy. Batch 6 can proceed after 4 without waiting for 5. Ship the partial-coverage warning and sample guard early if they can be isolated. Do not defer regression tests to the release batch.
+Implement **all remaining batches (2–10) as one continuous effort**. Batch numbers identify groups of related findings and acceptance criteria. They provide a way to track progress within the full remediation.
+
+- Establish a fresh baseline from the completed Batch 1 revision, including relevant tests, build and lint checks, visual references and performance measurements.
+- Work through the dependency order below. Coordinate independent work concurrently where practical, and run focused regression tests as each fix lands.
+- Continue directly into the next eligible batch without waiting for separate approval, committing at each batch boundary or ending the implementation effort to report an intermediate result.
+- Update each batch's acceptance checklist and verification evidence as work progresses. Preserve the approved scope, existing functionality and visual quality.
+- Resolve failures and continue independent work when a particular check is blocked. Record the specific blocker and any outstanding acceptance criteria. Live checks requiring credentials, paid services or separate authorization retain those requirements.
+- Complete the final integrated release gate, rerun the relevant workspace checks, compare applicable performance and visual measurements with the baseline, inspect the final diff and report the results across all batches.
+
+Batches 2, 3, 4 and 8 can begin from the existing storage safeguards, with coordination between 3 and 4. Batch 5 requires module identity, job ownership and the host-key policy. Batch 6 can proceed after 4. Batch 7 depends on Batch 3 for pagination. Capture performance baselines early and apply Batch 9 optimizations only where measurements justify them. Batch 10 provides the final integrated release gate. Ship the partial-coverage warning and sample guard early if they can be isolated.
 
 | Batch | Deliverable | Depends on | Risk | Engineer-days |
 |---|---|---|---|---:|
@@ -136,7 +145,7 @@ Create app-owned private directories as `0700` and sensitive files, temporary re
 - [x] Two stale snapshots cannot discard unrelated notes or progress. A second writer either coordinates or is explicitly denied writes.
 - [x] Under permissive umasks, inspect modes at creation, before publication, and after replacement. No sensitive file is exposed before a later `chmod`.
 
-**Stop condition:** no verified failure silently destroys the only usable note or replaces a damaged library with sample data.
+**Batch 1 acceptance gate:** no verified failure silently destroys the only usable note or replaces a damaged library with sample data.
 
 ### Batch 1 results against `671cf54`
 
@@ -172,11 +181,11 @@ Startup now checks existing permissions. These measurements do not establish rel
 
 **Review fixes.** Before rolling back a move, recovery reads the original note and verifies its ID. If that check fails, it leaves the destination, transcript and journal untouched for manual recovery. Module renames validate and stage every affected note, then journal the original bytes before replacing any note. A failed publication triggers immediate rollback. If interrupted, the next locked access resumes recovery using the index revision.
 
-**Scope boundary.** Delete now publishes the index before file removal so failed publication cannot discard the source. Batch 2 still owns deletion confirmation, recoverable cleanup and error reporting, UI responsiveness and module identity. No later batch is marked complete.
+**Scope boundary.** Delete now publishes the index before file removal so failed publication cannot discard the source. Batch 2 took over deletion confirmation, recoverable cleanup and error reporting, UI responsiveness and module identity.
 
 ## Batch 2 — Correct library mutations and module identity
 
-**Status:** Next batch. Start from the verified Batch 1 storage safeguards and rerun the relevant baseline checks before implementation. The transactional rename regression already passes from Batch 1 review fixes. The remaining acceptance criteria below are open.
+**Baseline for Batches 2–10.** At `9b779ec`, locked offline builds passed and 64 tests passed with four external tests ignored. Clippy reported 18 warnings and rustfmt found differences in 12 files. Commit `aaad174` isolated formatting. Release measurements and six Xvfb views were captured for comparison.
 
 Confirm permanent deletion and stage it recoverably through index commit. Distinguish a missing optional transcript from an I/O failure. Avoid indefinite retention of deleted data or recovery that resurrects intentional deletions.
 
@@ -184,10 +193,14 @@ Resolve rename paths from the loaded summaries, validate files and stage changes
 
 **Tests and acceptance**
 
-- [ ] Cancel deletion, deny file removal, omit an optional transcript and fail index commit. Cancellation changes nothing; failures are accurately reported and committed data remains recoverable.
+- [x] Cancel deletion, deny file removal, omit an optional transcript and fail index commit. Cancellation changes nothing; failures are accurately reported and committed data remains recoverable.
 - [x] Rename modules of 1, 50 and 200 notes. Inject failures after the first, middle and last replacements. After recovery, index and document metadata agree.
-- [ ] Instrument index reads: their count per rename is bounded independently of note count. During bulk I/O, the UI continues to process input; an old completion cannot replace newer state.
-- [ ] Exercise `A+B`, `A B`, Unicode-only names, duplicate names and coded modules renamed without their code. Existing unique IDs remain stable, new distinct IDs do not collide, and selecting an existing module preserves its code.
+- [x] Instrument index reads: their count per rename is bounded independently of note count. During bulk I/O, the UI continues to process input; an old completion cannot replace newer state.
+- [x] Exercise `A+B`, `A B`, Unicode-only names, duplicate names and coded modules renamed without their code. Existing unique IDs remain stable, new distinct IDs do not collide, and selecting an existing module preserves its code.
+
+**Verification.** [Transaction tests](crates/core/src/storage/transaction.rs) count one index read per rename at all three sizes. The delete journal retains both files until the index commits. A blocked cleanup warns, pauses further writes and retries on the next access. Tests cover missing transcripts and interrupted cleanup. Escape dismissed the confirmation under Xvfb with the sample intact. The directory lock also releases if an unrelated child inherits a duplicate descriptor.
+
+Bulk renames run on a Tokio blocking worker. The UI checks the library revision in memory before accepting the result and reloads the latest index after intervening changes. [Storage regressions](crates/core/tests/storage_regressions.rs) cover suffixes, existing folder IDs and explicit repair with `--repair-modules`. In a separate Xvfb stress run with 200 notes (199 with 1.5 MB summaries in the note body), Quick Switcher opened while the old folder name was still on disk. The new name then committed. This extreme fixture reached 1,092,824 KiB peak RSS including the GUI and temporary staging.
 
 ## Batch 3 — Make authentication and sign-out deterministic
 
@@ -199,11 +212,15 @@ Define host-scoped remote keys and backward-compatible lookup using existing not
 
 **Tests and acceptance**
 
-- [ ] Test valid custom tenants, external SSO redirects, unrelated URLs containing the hostname, malformed origins and wrong-host helper output. No credentials are sent before origin approval.
-- [ ] Test invalid cookies, zero lectures, expiry and transient failure. Success requires verification; transient failures preserve valid stored credentials.
-- [ ] Complete refresh, sign-in, download and diagnostic callbacks after sign-out or account replacement. Old results cannot restore data or publish work for another session.
-- [ ] Inject credential save and deletion failures, then restart. No false success or silent return to an unexpected account. No cookie values appear in diagnostics or errors.
-- [ ] Identical synthetic session IDs on two hosts do not cross-select notes or progress; legacy records remain recoverable. Local notes remain readable while signed out.
+- [x] Test valid custom tenants, external SSO redirects, unrelated URLs containing the hostname, malformed origins and wrong-host helper output. No credentials are sent before origin approval.
+- [x] Test invalid cookies, zero lectures, expiry and transient failure. Success requires verification; transient failures preserve valid stored credentials.
+- [x] Invalidate refresh, sign-in, download and diagnostic ownership on sign-out or replacement. Exercise stale callback guards with synthetic state.
+- [x] Inject credential save and deletion failures, then restart. No false success or silent return to an unexpected account. No cookie values appear in diagnostics or errors.
+- [x] Identical synthetic session IDs on two hosts do not cross-select notes or progress; legacy records remain recoverable. Local notes remain readable while signed out.
+
+**Verification.** [Origin tests](crates/core/src/origin.rs), helper checks and [account tests](crates/state/src/app_state/auth.rs) cover malformed hosts, intermediary redirects and wrong-tenant results. Custom tenants need approval even on restart. The first successful page verifies access and supplies the browser rows. Response fixtures distinguish an empty page, expiry and an outage. Stored sessions start unverified. The revocation marker protects against interrupted credential replacement or deletion when the directory remains writable. If even that write fails, the UI warns that credentials may survive.
+
+Account invalidation clears remote state, invalidates pending callbacks and cancels authenticated jobs. Tests exercise the shared ownership checks and restart faults with disposable credentials. The callbacks were reviewed individually. A live account switch was outside this run. Host-qualified keys separate identical session IDs. Ambiguous legacy completion records remain unassigned.
 
 ## Batch 4 — Correct generation ownership and child-process lifetime
 
@@ -213,10 +230,14 @@ Use stage-appropriate deadlines covering pipes, execution and fallback attempts.
 
 **Tests and acceptance**
 
-- [ ] Fake successful, malformed, repaired, failed and hung processes. Cancel during preparation, transcription, first generation and repair. Cancellation, timeout and ordinary failure produce distinct outcomes.
-- [ ] Cancel A, start B, then complete A with success and failure. A cannot write, reroute, notify as current, clear B or disable B's cancellation.
-- [ ] Hung children exit within the configured timeout plus a documented cleanup allowance. No schema files remain after normal exits, cancellation, errors or timeouts.
-- [ ] GPU-to-CPU fallback still works. A signed-out user can cancel cached regeneration without authenticating.
+- [x] Fake successful, malformed, repaired, failed and hung processes. Cancel during preparation, transcription, first generation and repair. Cancellation, timeout and ordinary failure produce distinct outcomes.
+- [x] Cancel A, start B, then complete A with success and failure. A cannot write, reroute, notify as current, clear B or disable B's cancellation.
+- [x] Hung children exit within the configured timeout plus a documented cleanup allowance. No schema files remain after normal exits, cancellation, errors or timeouts.
+- [x] GPU-to-CPU fallback still works. A signed-out user can cancel cached regeneration without authenticating.
+
+**Verification.** [Job tests](crates/state/src/app_state/generation.rs) cover pending preparation, cancellation, replacement and account changes. Both success and failure pass through the same ownership check. The final save runs inside one serialized GPUI update. Cancellation stops there and slow storage can briefly delay input. [Fake processes](crates/core/tests/generation.rs) exercised both AI attempts. A cancelled fake Whisper worker was reaped without starting a CPU retry. A separate failed GPU run successfully fell back to CPU.
+
+The deadlines are 30 minutes for model setup, 60 minutes for audio including FFmpeg, four hours for all transcription attempts and 15 minutes for generation including repair. [Process tests](crates/core/src/process.rs) cover blocked pipes. Cancellation kills the process group and allows five seconds for asynchronous reaping. A managed schema file spans both turns and is removed on exit.
 
 ## Batch 5 — Make regeneration predictable and non-destructive
 
@@ -226,10 +247,15 @@ Exclude the sample placeholder from regeneration unless a real source transcript
 
 **Tests and acceptance**
 
-- [ ] Regenerate from the reader and ReCap. Note count and logical ID remain stable; ReCap opens the committed content. Manual module and completion state survive.
-- [ ] Cancel or fail each save stage. The prior note and transcript remain intact after restart.
-- [ ] Delete or move the target mid-job. No silent resurrection or reversal of a newer filing decision.
-- [ ] Existing duplicates remain available with deterministic selection. No AI process starts for the built-in placeholder.
+- [x] Regenerate from the reader with a fake CLI and verify ReCap lookup in storage fixtures. Note count, logical ID, filing and completion survive.
+- [ ] Exercise authenticated ReCap generation and reopening against a live tenant.
+- [x] Cancel or fail each save stage. The prior note and transcript remain intact after restart.
+- [x] Delete or move the target mid-job. No silent resurrection or reversal of a newer filing decision.
+- [x] Existing duplicates remain available with deterministic selection. No AI process starts for the built-in placeholder.
+
+**Verification.** The reader uses the selected summary. ReCap and the switcher select the newest generation for the host and session with an ID tie-breaker. The locked save checks the original summary and preserves source, ID, filing and completion. Storage fixtures cover duplicates, a competing creation, moves, deletion and fault injection around note, transcript and index publication.
+
+Under Xvfb with a private temporary home, the unmodified sample had no regeneration control. After substituting a fixture transcript and a fake CLI, the first signed-out job was cancelled and its process reaped. The next job replaced the intended note while preserving its count, ID, module, completion and full transcript.
 
 ## Batch 6 — Protect transcript privacy and generation correctness
 
@@ -239,10 +265,15 @@ Require fields per generated block variant within the provider's supported schem
 
 **Tests and acceptance**
 
-- [ ] Test byte lengths just below, at and above 110,000 and 120,000, including multibyte boundaries and oversized repair output. Every application-imposed omission is disclosed; cached source text remains complete.
-- [ ] Fake CLI process inspection finds no transcript or repair sentinel in AI arguments. Verify structured success, failure and repair envelopes, then confirm compatibility with a separately authorised real CLI check.
-- [ ] Positive and negative fixtures cover every block variant, including missing code fields, null callout titles and malformed diagrams. Supported valid fixtures deserialize; known invalid cases fail before persistence. Existing saved notes still open.
-- [ ] Record the external Whisper vocabulary transport decision and compare transcription quality before changing prompt behaviour.
+- [x] Test byte lengths just below, at and above 110,000 and 120,000, including multibyte boundaries and oversized repair output. Every application-imposed omission is disclosed; cached source text remains complete.
+- [x] Inspect both fake CLI invocations for sensitive arguments and verify success, failure and repair envelopes.
+- [ ] Verify successful structured generation and repair with a separately authorised authenticated CLI.
+- [x] Positive and negative fixtures cover every block variant, including missing code fields, null callout titles and malformed diagrams. Supported valid fixtures deserialize; known invalid cases fail before persistence. Existing saved notes still open.
+- [x] Record the external Whisper vocabulary transport decision. Retain prompting pending a representative transcription quality comparison.
+
+**Verification.** [Boundary and transport tests](crates/core/tests/generation.rs) inspect real child arguments, stdin, success and failure envelopes, malformed output, oversized repair and schema lifetime. Partial coverage survives save, display and Markdown export. [Shared fixtures](crates/core/tests/blocks.json) passed both Serde and [Draft 7 validation](scripts/check-schema.py) for nine valid variants and 13 invalid cases. The generator additionally rejects dangling diagram references. Saved notes retain their previous defaults.
+
+The installed `agy` 1.5.30 accepted the stream and schema options with a non-sensitive fixture in an isolated home without networking. It returned a structured authentication error. Successful provider handling of the schema and repair still needs an authorised test. The installed optional Whisper CLI advertises only `--prompt` for vocabulary. The [README](README.md#ai-transport-and-coverage) discloses its argument visibility. The bundled backend uses stdin. Vocabulary was unchanged, so no quality comparison was used to justify removing it.
 
 ## Batch 7 — Restore discoverability and accurate navigation
 
@@ -252,10 +283,14 @@ Resolve section targets after layout using measured positions or stable anchors.
 
 **Tests and acceptance**
 
-- [ ] With 200+ lectures and 12+ folders, unique matches beyond position 40 and folders beyond eight are reachable. A crowded query does not permanently hide commands or relevant lectures.
-- [ ] Overlapping pages produce no duplicate rows. Additional pages are reachable; loading errors retain the current page and permit retry.
-- [ ] Test uneven sections, glossary and self-check, resized windows, different font sizes, and normal/reader modes. Requested headings are visible subject to scroll bounds; unrelated renders do not jump back.
-- [ ] Opening another note does not inherit unrelated scroll position. Failed opens cannot send a target to the previous document.
+- [x] With 200+ lectures and 12+ folders, unique matches beyond position 40 and folders beyond eight are reachable. A crowded query does not permanently hide commands or relevant lectures.
+- [x] Overlapping pages produce no duplicate rows. Additional pages are reachable; loading errors retain the current page and permit retry.
+- [x] Test uneven sections, glossary and self-check, resized windows, different font sizes, and normal/reader modes. Requested headings are visible subject to scroll bounds; unrelated renders do not jump back.
+- [x] Opening another note does not inherit unrelated scroll position. Failed opens cannot send a target to the previous document.
+
+**Verification.** Fixtures cover 235 unique lectures, 13 folders and overlapping pages. The switcher ranks across the cache before taking 16 results and reserves space for commands and lectures. The folder picker lists all folders. Load more requests pages starting at zero with 150 requested rows, retains existing results on transient failure and stops when no new IDs arrive. A final empty fetch may be needed.
+
+Xvfb checks covered the first and second outline links, glossary, self-check, a switcher jump to the third section, a second note, reader mode, resizing and 14/15 px text. End targets clamp to the bottom. The reader uses measured positions and consumes the target once. An open clears the old request before loading, and only success installs a new scroll state. Late callbacks check both the reader generation and requested anchor.
 
 ## Batch 8 — Correct settings and exports
 
@@ -265,8 +300,10 @@ Escape Markdown table cells, choose delimiters from literal content and preserve
 
 **Tests and acceptance**
 
-- [ ] Ten rapid toggles settle on the last requested theme. Enabling reduced motion prevents all earlier animation tasks from changing it. Failed writes are visible; successful settings survive restart.
-- [ ] Delimiter-heavy fixtures cover nested backticks, pipes, multiline cells, diagram labels and edge styles. Ordinary sample exports remain semantically unchanged.
+- [x] Ten rapid toggles settle on the last requested theme. Enabling reduced motion prevents all earlier animation tasks from changing it. Failed writes are visible; successful settings survive restart.
+- [x] Delimiter-heavy fixtures cover nested backticks, pipes, multiline cells, diagram labels and edge styles. Ordinary sample exports remain semantically unchanged.
+
+**Verification.** Xvfb testing exercised ten rapid changes, reduced motion and 15 px text. The last dark selection persisted. Making the settings path a directory produced a visible session-only warning while light mode remained active. An animation generation check guards each frame of the 320 ms fade. Export tests cover dynamic fences and spans, pipes, line breaks, quoted labels, unsafe identifiers, solid and dashed edges, and the sample. Public caption APIs remain available.
 
 ## Batch 9 — Measure before optimising
 
@@ -282,10 +319,33 @@ Use repeated release-build runs on documented hardware and fixed fixtures. Recor
 
 **Tests and acceptance**
 
-- [ ] Record baseline and post-change distributions on the same hardware. Use 16.7 ms per frame as a 60 Hz reference, not a claimed existing result.
-- [ ] Require repeatable improvement in the target workload without meaningful regression elsewhere. If no material bottleneck exists, close the task without modifying code.
-- [ ] Verify cache invalidation after regeneration, theme, font and viewport changes. Bound cache memory. Do not cache stale content using note ID alone.
-- [ ] Compare representative transcripts before and after allocation changes. No new omissions, boundary duplication or loss of fallback. Do not weaken content verification based only on timestamps or size.
+- [x] Record baseline and post-change distributions on the same hardware. Use 16.7 ms per frame as a 60 Hz reference, not a claimed existing result.
+- [x] Require repeatable improvement in the target workload without meaningful regression elsewhere. If no material bottleneck exists, close the task without modifying code.
+- [x] Verify cache invalidation after regeneration, theme, font and viewport changes. Bound cache memory. Do not cache stale content using note ID alone.
+- [x] Preserve the existing audio allocation strategy, CPU fallback and SHA-256 checks. Require representative transcript comparisons before any future allocation change.
+
+**Release measurements.** Intel i7-1195G7, eight logical CPUs, 15 GiB RAM, Linux 7.3.6, Rust 1.100. The [measurement example](crates/core/examples/measure.rs) uses one warm-up and 21 timed runs with a disposable library on tmpfs and warm model files. These numbers exclude physical disk latency. The comparison uses the same fixtures on `9b779ec` and the remediated build.
+
+| Median / p95 | Before | After |
+|---|---:|---:|
+| Open storage and 200-note index, µs | 1,363 / 1,396 | 1,372 / 1,534 |
+| Rename 200 notes, µs | 26,512 / 26,978 | 26,597 / 26,853 |
+| Clone and estimate reading time for 20× sample, µs | 707 / 743 | 834 / 853 |
+| SHA-256 of both models, µs | 177,430 / 178,204 | 176,262 / 176,654 |
+| Construct workspace with 5× sample, ms | 12.353 / 16.821 | 1.952 / 2.120 |
+| Interval between renders in Xvfb, ms | 48.017 / 55.154 | 47.999 / 48.212 |
+
+The isolated reading-time benchmark got slower. The actual reader avoids two full note clones. Temporary instrumentation timed shell render entry through workspace construction with five copies of the sample sections and unique IDs. Unrelated state notifications requested the next frame. Two alternating runs per build retained frames 11–90 each. Median construction times were 12.345 and 12.357 ms before, 1.955 and 1.951 ms after. Xvfb intervals exceed the 16.7 ms reference and do not demonstrate real-display frame rates.
+
+Profiling put syntax highlighting well ahead of diagram layout and math parsing. Only Syntect spans are cached, limited to 64 entries and a 4 MiB budget per UI thread. [Tests](crates/views/src/reader/code.rs) cover exact code, language and theme keys. Font and viewport changes still lay out the text afresh. Twelve one-second idle samples on each build showed zero CPU ticks at 10 ms resolution and median / maximum voluntary context switches of 4 / 7 per second. These switches are a proxy for wakeups. In this run RSS was 206,548 vs 222,472 KiB.
+
+| Bundled CPU VAD on silent 16 kHz mono WAV, five runs | Before median / max seconds | After median / max seconds | Approximate median peak RSS on both |
+|---|---:|---:|---:|
+| 30 minutes | 6.952 / 7.088 | 6.502 / 12.806 | 136 MiB |
+| 60 minutes | 14.316 / 22.013 | 13.199 / 13.227 | 246 MiB |
+| 120 minutes | 35.067 / 100.716 | 27.890 / 33.365 | 466 MiB |
+
+All silence runs returned no speech. Concurrent compilation affected timings. This fixture measures loading and voice detection only. Representative speech quality, decoder cost, real hardware wakeups and the percentage of full lecture time spent hashing remain unmeasured. No audio allocation, segmentation, vocabulary or model verification changes were justified.
 
 ## Batch 10 — Establish release safeguards
 
@@ -293,10 +353,29 @@ Document native GTK3, WebKitGTK, GPUI Linux backend, FFmpeg, Vulkan and build-to
 
 **Tests and acceptance**
 
-- [ ] A clean supported Linux environment builds both executables using documented steps and `cargo build --workspace --locked`.
-- [ ] After dependency provisioning, locked offline workspace tests pass without production credentials. Formatting passes after its dedicated baseline change; Clippy has a documented enforced baseline.
-- [ ] Dependency advisory checks run and produce reviewable results. Font redistribution rights and required notices are documented before binary distribution.
-- [ ] Separately authorised live SSO, pagination and AI protocol checks are recorded before claiming those integrations verified.
+- [x] Build both executables using `cargo build --workspace --locked` from a fresh target directory on the provisioned Linux host.
+- [ ] Repeat the documented provisioning and build from a clean supported Linux installation.
+- [x] After dependency provisioning, locked offline workspace tests pass without production credentials. Formatting passes after its dedicated baseline change; Clippy has a documented enforced baseline.
+- [x] Dependency advisory checks run and produce reviewable results. Font redistribution rights and required notices are documented before binary distribution.
+- [ ] Complete separately authorised live SSO/MFA, pagination and AI protocol checks before claiming those integrations verified.
+
+**Integrated checks.** Both executables built with `cargo build --workspace --locked` in a separate target directory started empty on the provisioned Linux machine. The build resumed after an interruption. The locked offline release build also passed. The [release script](scripts/check-release) passed with Python jsonschema available, including installer syntax, rustfmt, locked offline build, all-target check, Clippy with warnings denied and 92 tests passed, four external tests ignored, zero failures. The schema check accepted all nine positive fixtures and rejected all 13 negative fixtures. The optional installer was syntax-checked only. Locked versions, GPUI revision and installer source pins are unchanged.
+
+**Distribution review.** The five embedded Inter 4.001 font files identify the Inter Project Authors and SIL OFL 1.1. Include the [copyright and licence](assets/fonts/OFL.txt) with distributions as described in the [README](README.md#linux-build-and-release-checks).
+
+`cargo audit` 0.23.0 with RustSec database `79da0be5562ad9d0ef2455b2ec0144c376375db4` (2026-12-17, 1,659 advisories) reported zero classified vulnerabilities and ten warnings. The [glib 0.18.5 VariantStrIter unsoundness advisory](https://rustsec.org/advisories/RUSTSEC-2024-0429.html) requires glib 0.20 or later for the fix. The GTK3 helper uses the older binding family. No direct use was found in the workspace. Review transitive exposure before distribution. No warning was suppressed.
+
+| Unmaintained dependency | RustSec ID |
+|---|---|
+| bincode | 2025-0141 |
+| chrono | 2026-0543 |
+| paste | 2024-0436 |
+| proc-macro-error | 2024-0370 |
+| ttf-parser | 2026-0192 |
+| yaml-rust | 2024-0320 |
+| zbus_names | 2026-0371 |
+| zvariant | 2026-0370 |
+| zvariant_derive | 2026-0372 |
 
 ## Preservation and final release gate
 
@@ -304,8 +383,11 @@ Keep the existing GPUI/GTK helper isolation, Tokio runtime, native mathematics a
 
 Do not introduce a database migration, framework replacement, general workflow engine, global identifier rewrite, automatic duplicate deletion, blanket animation removal, reader virtualisation or mandatory chunking to close these findings. Extract small helpers only where they eliminate divergent behaviour.
 
-- [ ] Storage fault tests show no loss of the only usable note, no silent reseeding, no stale overwrites and private creation from the outset.
-- [ ] Account changes and cancellation cannot publish stale results. Regeneration preserves the intended note, transcript, progress and filing on every failure path.
-- [ ] AI transport protects transcript content and discloses application-imposed omissions. Search and measured navigation work on representative libraries.
-- [ ] Visual comparisons and interaction checks preserve reading quality and accessibility settings. No known P1 remains open.
-- [ ] Offline regressions, clean build and distribution checks pass. Record any unverified live or performance assumptions explicitly rather than claiming success.
+- [x] Storage fault tests show no loss of the only usable note, no silent reseeding, no stale overwrites and private creation from the outset.
+- [x] Account changes and cancellation cannot publish stale results. Regeneration preserves the intended note, transcript, progress and filing on every failure path.
+- [x] AI transport protects transcript content and discloses application-imposed omissions. Search and measured navigation work on representative libraries.
+- [x] Visual comparisons and interaction checks preserve reading quality and accessibility settings. No known P1 remains open.
+- [x] Run offline regressions, debug and release builds, advisory and font checks. Record unverified live and performance assumptions.
+- [ ] Before distribution, review the GTK3 dependency advisory and maintenance warnings, verify clean-OS provisioning and complete the authorised integration checks.
+
+**Visual and release review.** Compared the six Batch 0 views and fresh release captures from `9b779ec` under Xvfb with disposable data. The reader, narrow layout, light and dark themes, signed-out ReCap and settings retained their visual hierarchy. Reader mode was pixel-identical to the fresh release baseline. The main intentional differences were hiding regeneration for the placeholder and updating sign-in guidance. Normalised image RMSE against the fresh captures ranged from 0 to 0.043. The offline checks found no outstanding reproducible P1. No real library, production credentials or paid AI calls were used. The open checks above remain release conditions.

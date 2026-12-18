@@ -8,40 +8,102 @@ use gpui::{
 };
 use lectureright_core::note::{
     DiagramEdge, DiagramKind, DiagramNode, EdgeStyle, FlowDirection, NodeShape, Point2,
-    diagram::layout_with_labels,
+    diagram::layout_with_sizes,
 };
-use ui::{ActiveTheme as _, Badge, Icon, SonoraTextExt as _, Text};
+use ui::{ActiveTheme as _, Badge, Icon, LEADING, SonoraTextExt as _, Text};
+
+fn node_text_width(shape: NodeShape, width: f32) -> f32 {
+    // A centered rectangle fits inside a diamond when the sum of its
+    // width and height fractions is at most one. Leave room for the outline.
+    if shape == NodeShape::Decision {
+        (width * 0.6 - 16.0).floor()
+    } else {
+        width - 24.0
+    }
+}
 
 pub fn render_diagram_block(
     block_key: &str,
-    title: Option<&str>,
-    caption: Option<&str>,
+    (title, caption): (Option<&str>, Option<&str>),
     kind: DiagramKind,
     direction: FlowDirection,
-    nodes: &[DiagramNode],
-    edges: &[DiagramEdge],
+    (nodes, edges): (&[DiagramNode], &[DiagramEdge]),
+    available_width: f32,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let mut font = gpui::font(theme.font_family);
-    font.weight = FontWeight::MEDIUM;
     let text = gpui::WindowTextSystem::new(cx.text_system().clone());
-    let size = Text::Tiny.size(theme.font_size);
-    let measure = |label: &str| {
+    let line_height = |step: Text| (f32::from(step.size(theme.font_size)) * LEADING).ceil();
+    let measure = |label: &str, step: Text, weight: FontWeight, width: Option<f32>| {
+        let mut font = gpui::font(theme.font_family);
+        font.weight = weight;
         let run = gpui::TextRun {
             len: label.len(),
-            font: font.clone(),
+            font,
             color: theme.muted_foreground,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        f32::from(text.layout_line(label.to_owned(), size, &[run], None).width).ceil()
+        let lines = text
+            .shape_text(
+                label.to_owned().into(),
+                step.size(theme.font_size),
+                &[run],
+                width.map(px),
+                None,
+            )
+            .unwrap_or_default();
+        let mut measured_width = 0.0_f32;
+        let mut measured_height = 0.0;
+        for line in lines {
+            let size = line.size(px(line_height(step)));
+            measured_width = measured_width.max(f32::from(size.width).ceil());
+            measured_height += f32::from(size.height);
+        }
+        (measured_width, measured_height)
     };
-    let mut graph = layout_with_labels(nodes, edges, direction, measure);
-    // Article width less article padding and the diagram card's padding and border.
-    if direction == FlowDirection::LeftRight && graph.width > 780.0 - 56.0 - 34.0 {
-        let vertical = layout_with_labels(nodes, edges, FlowDirection::TopDown, measure);
+    let measure_node = |node: &DiagramNode| {
+        let label = |width| measure(&node.label, Text::Small, FontWeight::SEMIBOLD, width);
+        let sublabel = |width| {
+            node.sublabel.as_deref().map_or((0.0, 0.0), |s| {
+                measure(s, Text::Tiny, FontWeight::NORMAL, width)
+            })
+        };
+        let natural_width = label(None).0.max(sublabel(None).0);
+        let content_width = (natural_width + 2.0).clamp(112.0, 216.0);
+        let width = if node.shape == NodeShape::Decision {
+            ((content_width + 16.0) / 0.6).ceil()
+        } else {
+            content_width + 24.0
+        };
+        let wrap_width = Some(node_text_width(node.shape, width) - 1.0);
+        let text_height = label(wrap_width).1
+            + sublabel(wrap_width).1
+            + if node.sublabel.is_some() { 2.0 } else { 0.0 };
+        let height = if node.shape == NodeShape::Decision {
+            ((text_height + 12.0) / 0.4).ceil()
+        } else {
+            (text_height + 16.0).max(if node.sublabel.is_some() { 60.0 } else { 46.0 })
+        };
+        (width, height)
+    };
+    let measure_label = |label: &str| {
+        let natural_width = measure(label, Text::Tiny, FontWeight::MEDIUM, None).0;
+        let width = (natural_width + 2.0).clamp(18.0, 240.0);
+        let height = measure(label, Text::Tiny, FontWeight::MEDIUM, Some(width - 1.0)).1;
+        (width + 16.0, (height + 6.0).max(20.0))
+    };
+    let mut graph = layout_with_sizes(nodes, edges, direction, measure_node, measure_label);
+    // Account for the diagram card's padding and border.
+    if direction == FlowDirection::LeftRight && graph.width > available_width - 34.0 {
+        let vertical = layout_with_sizes(
+            nodes,
+            edges,
+            FlowDirection::TopDown,
+            measure_node,
+            measure_label,
+        );
         if vertical.width < graph.width {
             graph = vertical;
         }
@@ -158,7 +220,7 @@ pub fn render_diagram_block(
                 NodeShape::StartEnd => (
                     theme.background,
                     theme.foreground.opacity(0.6),
-                    px(999.0),
+                    px(node.height.min(46.0) * 0.5),
                     true,
                 ),
                 NodeShape::Process => (theme.background, theme.border, theme.radius, true),
@@ -188,8 +250,6 @@ pub fn render_diagram_block(
                 .top(px(node.y))
                 .w(px(node.width))
                 .h(px(node.height))
-                .px(px(10.0))
-                .py(px(6.0))
                 .rounded(radius)
                 .bg(bg)
                 .when(border_w, |d| d.border_1().border_color(border))
@@ -200,8 +260,12 @@ pub fn render_diagram_block(
                 .gap(px(2.0))
                 .child(
                     div()
+                        .w(px(node_text_width(node.shape, node.width)))
+                        .flex_none()
+                        .whitespace_normal()
                         .text_center()
                         .text_step(Text::Small, theme.font_size)
+                        .line_height(px(line_height(Text::Small)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(node.label.clone()),
@@ -209,8 +273,13 @@ pub fn render_diagram_block(
                 .when_some(node.sublabel.clone(), |d, sub| {
                     d.child(
                         div()
+                            .w(px(node_text_width(node.shape, node.width)))
+                            .flex_none()
+                            .whitespace_normal()
                             .text_center()
                             .text_step(Text::Tiny, theme.font_size)
+                            .line_height(px(line_height(Text::Tiny)))
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(theme.muted_foreground)
                             .child(sub),
                     )
@@ -224,22 +293,28 @@ pub fn render_diagram_block(
                 div()
                     .absolute()
                     .left(px(pos.x - edge.label_width * 0.5))
-                    .top(px(pos.y - 10.0))
+                    .top(px(pos.y - edge.label_height * 0.5))
                     .w(px(edge.label_width))
-                    .whitespace_nowrap()
-                    .h(px(20.0))
-                    .px(px(6.0))
+                    .h(px(edge.label_height))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(999.0))
+                    .rounded(px(edge.label_height.min(24.0) * 0.5))
                     .bg(theme.popover)
                     .border_1()
                     .border_color(theme.border)
                     .text_step(Text::Tiny, theme.font_size)
+                    .line_height(px(line_height(Text::Tiny)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child(label.clone()),
+                    .child(
+                        div()
+                            .w(px(edge.label_width - 16.0))
+                            .flex_none()
+                            .whitespace_normal()
+                            .text_center()
+                            .child(label.clone()),
+                    ),
             )
         }));
 
@@ -257,19 +332,27 @@ pub fn render_diagram_block(
             div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap(px(8.0))
-                .child(Badge::text(kind_badge))
+                .child(Badge::text(kind_badge).flex_none().h_auto().min_h(px(18.0)))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(5.0))
                         .text_step(Text::Label, theme.font_size)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child(Icon::GitBranch.glyph())
-                        .child(title.unwrap_or("Diagram").to_string()),
+                        .child(div().flex_none().child(Icon::GitBranch.glyph()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .child(title.unwrap_or("Diagram").to_string()),
+                        ),
                 ),
         )
         .child(

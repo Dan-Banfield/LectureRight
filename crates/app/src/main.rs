@@ -35,6 +35,22 @@ fn main() {
         eprintln!("Could not open LectureRight storage. {err:#}");
         std::process::exit(1);
     });
+    if std::env::args_os().nth(1).as_deref() == Some("--repair-modules".as_ref()) {
+        match storage.repair_modules() {
+            Ok(index) if index.warning.is_none() => {
+                println!("Checked {} module folders.", index.modules.len())
+            }
+            Ok(index) => {
+                eprintln!("Repair incomplete. {}", index.warning.unwrap());
+                std::process::exit(1)
+            }
+            Err(e) => {
+                eprintln!("Repair stopped. {e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some("--recover-library".as_ref()) {
         eprintln!(
             "Rebuilding from notes cannot restore progress, empty folders or original ordering."

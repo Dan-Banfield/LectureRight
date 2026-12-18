@@ -1,0 +1,28 @@
+{
+  "valid": [
+    {"type":"heading","level":2,"text":"Heading"},
+    {"type":"paragraph","spans":[{"kind":"text","value":"a"}]},
+    {"type":"bullet_list","items":[{"spans":[]}]},
+    {"type":"callout","title":"Remember","kind":"warning"},
+    {"type":"code_block","language":"rust","code":"main()"},
+    {"type":"math_block","latex":"x"},
+    {"type":"diagram","kind":"flowchart","nodes":[{"id":"a","label":"A"}]},
+    {"type":"table","headers":["x"],"rows":[["y"]]},
+    {"type":"timeline","steps":[{"title":"First","detail":"a"}]}
+  ],
+  "invalid": [
+    {"type":"heading","level":2},
+    {"type":"paragraph","spans":[{"kind":"unknown","value":"x"}]},
+    {"type":"bullet_list","items":[{}]},
+    {"type":"callout","title":null,"kind":"info"},
+    {"type":"callout","title":"x","kind":"flowchart"},
+    {"type":"code_block","language":"rust"},
+    {"type":"code_block","code":"main()"},
+    {"type":"math_block","latex":null},
+    {"type":"diagram","kind":"warning","nodes":[]},
+    {"type":"diagram","kind":"flowchart","nodes":[{"id":"x"}]},
+    {"type":"diagram","nodes":[{"id":"x","label":"X"}],"edges":[{"to":"x"}]},
+    {"type":"table","headers":[]},
+    {"type":"timeline","steps":[{"title":"Bad"}]}
+  ]
+}

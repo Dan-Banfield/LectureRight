@@ -1,6 +1,6 @@
 //! Sonora modal overlays: Ctrl+K Quick Switcher, Paste Session Cookie,
 //! Transcript Viewer, Move/Rename Module, and Settings (Dark/Light OptionCards, typography, rounding,
-//! blur, reduce motion, Panopto host, Hydrogen High model, diagnostics).
+//! blur, reduce motion, Panopto host, local CLI agent and model, diagnostics).
 
 use gpui::{
     AnyElement, App, ClipboardItem, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -14,13 +14,15 @@ use ui::{
     SonoraTextExt as _, Switch, TabBar, Text, TextInputState,
 };
 
+use crate::agent_settings::AgentSettings;
+
 pub struct ModalInputs {
     pub quick_query: Entity<TextInputState>,
     pub cookie_host: Entity<TextInputState>,
     pub cookie_header: Entity<TextInputState>,
     pub module_input: Entity<TextInputState>,
     pub settings_host: Entity<TextInputState>,
-    pub settings_model: Entity<TextInputState>,
+    pub settings_agent: Entity<AgentSettings>,
     pub transcript_scroll: Scrollbar,
 }
 
@@ -32,6 +34,97 @@ pub fn render_active_modal(
     let modal = app_state.read(cx).modal.clone();
     match modal {
         ActiveModal::None => None,
+        ActiveModal::Delete(_) | ActiveModal::ConfirmHost(_) => {
+            let (title, detail, action) = match &modal {
+                ActiveModal::Delete(id) => {
+                    let name = app_state
+                        .read(cx)
+                        .library
+                        .notes
+                        .iter()
+                        .find(|n| n.id == *id)?
+                        .title
+                        .clone();
+                    (
+                        "Delete study note?",
+                        format!(
+                            "Permanently remove “{name}” and its cached transcript from this device?"
+                        ),
+                        "Delete permanently",
+                    )
+                }
+                ActiveModal::ConfirmHost(host) => (
+                    "Trust this ReCap host?",
+                    format!(
+                        "Only continue if https://{host} belongs to your institution. Your sign-in cookies will be sent to this host."
+                    ),
+                    "Trust and continue",
+                ),
+                _ => unreachable!(),
+            };
+            let dismiss = app_state.clone();
+            let cancel = app_state.clone();
+            let confirm = app_state.clone();
+            Some(
+                Modal::new("confirm-modal", title)
+                    .detail(detail)
+                    .on_dismiss(move |_, cx| dismiss.update(cx, |s, cx| s.close_modal(cx)))
+                    .action(
+                        Button::new("cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(move |_, _, cx| cancel.update(cx, |s, cx| s.close_modal(cx))),
+                    )
+                    .action(
+                        Button::new("confirm")
+                            .when(matches!(modal, ActiveModal::Delete(_)), Button::destructive)
+                            .label(action)
+                            .on_click(move |_, _, cx| {
+                                confirm.update(cx, |s, cx| {
+                                    if s.modal == modal {
+                                        match &modal {
+                                            ActiveModal::Delete(id) => s.delete_note(id, cx),
+                                            ActiveModal::ConfirmHost(_) => s.confirm_login(cx),
+                                            _ => {}
+                                        }
+                                    }
+                                })
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        }
+        ActiveModal::Folders => {
+            let dismiss = app_state.clone();
+            let mut list = div()
+                .id("folder-choices")
+                .max_h(px(340.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.));
+            for folder in &app_state.read(cx).recap_folders {
+                let state = app_state.clone();
+                let id = folder.id.clone();
+                list = list.child(
+                    Button::new(SharedString::from(format!("folder-{id}")))
+                        .ghost()
+                        .label(folder.display_name.clone())
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |s, cx| {
+                                s.set_recap_folder_filter(Some(id.clone()), cx);
+                                s.close_modal(cx);
+                            });
+                        }),
+                );
+            }
+            Some(
+                Modal::new("folders", "All ReCap modules")
+                    .child(list)
+                    .on_dismiss(move |_, cx| dismiss.update(cx, |s, cx| s.close_modal(cx)))
+                    .into_any_element(),
+            )
+        }
         ActiveModal::QuickSwitcher => Some(render_quick_switcher(app_state, inputs, cx)),
         ActiveModal::PasteCookie => Some(render_paste_cookie(app_state, inputs, cx)),
         ActiveModal::TranscriptViewer => Some(render_transcript_viewer(app_state, inputs, cx)),
@@ -55,7 +148,13 @@ fn render_quick_switcher(
     let hits = app_state.read(cx).quick_search(&query);
     let st_dismiss = app_state.clone();
 
-    let mut results = div().flex().flex_col().gap(px(4.0)).max_h(px(360.0));
+    let mut results = div()
+        .id("quick-results")
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .max_h(px(360.0));
     if hits.is_empty() {
         results = results.child(
             div()
@@ -73,6 +172,7 @@ fn render_quick_switcher(
                 div()
                     .id(SharedString::from(format!("qs-hit-{i}")))
                     .w_full()
+                    .flex_none()
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(theme.radius)
@@ -284,13 +384,19 @@ fn render_move_module(
             existing_modules.into_iter().map(|m| {
                 let st_pick = app_state.clone();
                 let nid = note_id.clone();
-                let name = m.name.clone();
+                let module_id = m.id.clone();
+                let label = match &m.code {
+                    Some(code) if !m.name.contains(code) => format!("{code} · {}", m.name),
+                    _ => m.name,
+                };
                 Button::new(SharedString::from(format!("pick-mod-{}", m.id)))
                     .secondary()
                     .small()
-                    .label(m.name)
+                    .label(label)
                     .on_click(move |_, _, cx| {
-                        st_pick.update(cx, |s, cx| s.move_note_to_module(&nid, &name, cx));
+                        st_pick.update(cx, |s, cx| {
+                            s.move_note_to_module(&nid, &module_id, true, cx)
+                        });
                     })
             }),
         ))
@@ -307,7 +413,9 @@ fn render_move_module(
                 .on_click(move |_, _, cx| {
                     let target = mod_in.read(cx).value().to_string();
                     if !target.trim().is_empty() {
-                        st_save.update(cx, |s, cx| s.move_note_to_module(&note_id, &target, cx));
+                        st_save.update(cx, |s, cx| {
+                            s.move_note_to_module(&note_id, &target, false, cx)
+                        });
                     }
                 }),
         )
@@ -369,7 +477,7 @@ fn render_settings_modal(
     let st_diag = app_state.clone();
     let st_diag_copy = app_state.clone();
     let host_in = inputs.settings_host.clone();
-    let model_in = inputs.settings_model.clone();
+    let agent_in = inputs.settings_agent.clone();
 
     let rounding_idx = match settings.rounding {
         StoredRounding::Square => 0,
@@ -388,7 +496,7 @@ fn render_settings_modal(
     let s_save = settings.clone();
 
     Modal::new("settings-modal", "Settings")
-        .detail("Appearance (Sonora Design System), Panopto ReCap host, and Antigravity model")
+        .detail("Appearance (Sonora Design System), Panopto ReCap host, and local CLI agent")
         .width(px(580.0))
         .on_dismiss(move |_, cx| st_dismiss.update(cx, |s, cx| s.close_modal(cx)))
         .child(
@@ -607,23 +715,9 @@ fn render_settings_modal(
                                 .child("Panopto ReCap Host"),
                         )
                         .child(Input::new("set-host", &inputs.settings_host)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_step(Text::Small, theme.font_size)
-                                .text_color(theme.muted_foreground)
-                                .child("Antigravity (`agy`) Model"),
-                        )
-                        .child(Input::new("set-model", &inputs.settings_model)),
                 ),
         )
+        .child(inputs.settings_agent.clone())
         .when_some(diag.clone(), |d, report| {
             let report_copy = report.clone();
             d.child(
@@ -678,13 +772,10 @@ fn render_settings_modal(
                 .on_click(move |_, _, cx| {
                     let mut next = s_save.clone();
                     let h = host_in.read(cx).value().trim().to_string();
-                    let m = model_in.read(cx).value().trim().to_string();
                     if !h.is_empty() {
                         next.panopto_host = h;
                     }
-                    if !m.is_empty() {
-                        next.agy_model = m;
-                    }
+                    agent_in.read(cx).save(&mut next, cx);
                     st_save.update(cx, |s, cx| {
                         s.apply_settings(next, cx);
                         s.close_modal(cx);

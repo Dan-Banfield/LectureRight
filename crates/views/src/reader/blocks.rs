@@ -30,6 +30,10 @@ pub fn render_hero(note: &StudyNote, cx: &App) -> impl IntoElement {
     };
 
     div()
+        .when(note.partial_coverage, |hero| {
+            hero.child(div().text_color(theme.status_warning)
+                .child("Partial coverage · The AI received only part of the lecture. Open Transcript for the full text."))
+        })
         .w_full()
         .flex()
         .flex_col()
@@ -134,6 +138,7 @@ pub fn render_hero(note: &StudyNote, cx: &App) -> impl IntoElement {
 pub fn render_block(
     block_key: &str,
     block: &NoteBlock,
+    available_width: f32,
     app_state: &Entity<AppState>,
     cx: &App,
 ) -> AnyElement {
@@ -214,12 +219,11 @@ pub fn render_block(
             edges,
         } => render_diagram_block(
             block_key,
-            title.as_deref(),
-            caption.as_deref(),
+            (title.as_deref(), caption.as_deref()),
             *kind,
             *direction,
-            nodes,
-            edges,
+            (nodes, edges),
+            available_width,
             cx,
         )
         .into_any_element(),
@@ -303,8 +307,10 @@ pub fn render_inline_spans(spans: &[InlineSpan], theme: &Theme) -> StyledText {
             }
             InlineSpan::Italic(s) => {
                 text.push_str(s);
-                let mut st = HighlightStyle::default();
-                st.font_style = Some(FontStyle::Italic);
+                let st = HighlightStyle {
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                };
                 highlights.push((start..text.len(), st));
             }
             InlineSpan::Code(s) => {
@@ -375,12 +381,13 @@ fn render_callout(
                     div()
                         .flex()
                         .flex_row()
-                        .items_center()
+                        .items_start()
                         .gap(px(7.0))
                         .child(
                             div()
                                 .w(px(18.0))
                                 .h(px(18.0))
+                                .flex_none()
                                 .rounded(px(999.0))
                                 .bg(accent.opacity(0.18))
                                 .flex()
@@ -393,6 +400,7 @@ fn render_callout(
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .text_step(Text::Tiny, theme.font_size)
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(accent)
@@ -400,6 +408,9 @@ fn render_callout(
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_step(Text::Label, theme.font_size)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
@@ -409,6 +420,9 @@ fn render_callout(
                 .when(!body.is_empty(), |d| {
                     d.child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_size(Text::Label.size(theme.font_size))
                             .line_height(relative(READING_LEADING))
                             .text_color(theme.foreground.opacity(0.92))
@@ -418,19 +432,25 @@ fn render_callout(
                 .when(!bullets.is_empty(), |d| {
                     d.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
                             .children(bullets.iter().map(|b| {
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .items_start()
                                     .gap(px(8.0))
-                                    .child(div().text_color(accent).child("•"))
+                                    .child(div().flex_none().text_color(accent).child("•"))
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
+                                            .whitespace_normal()
                                             .text_size(Text::Label.size(theme.font_size))
                                             .line_height(relative(1.5))
                                             .text_color(theme.foreground.opacity(0.92))
@@ -549,6 +569,7 @@ fn render_timeline(title: Option<&str>, steps: &[TimelineStep], theme: &Theme) -
                         .gap(px(12.0))
                         .child(
                             div()
+                                .flex_none()
                                 .flex()
                                 .flex_col()
                                 .items_center()
@@ -630,8 +651,10 @@ pub fn render_glossary(terms: &[GlossaryTerm], cx: &App) -> impl IntoElement {
                 .gap(px(10.0))
                 .children(terms.iter().map(|term| {
                     div()
-                        .min_w(px(280.0))
                         .flex_1()
+                        .flex_basis(px(280.0))
+                        .min_w_0()
+                        .max_w_full()
                         .p(px(12.0))
                         .rounded(theme.radius)
                         .bg(theme.secondary)

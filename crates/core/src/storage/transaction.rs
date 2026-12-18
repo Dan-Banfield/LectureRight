@@ -33,11 +33,21 @@ struct PendingRename {
     originals: Vec<(String, String)>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingDelete {
+    revision: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    previous: Option<String>,
+    deleted: NoteSummary,
+}
+
 // Keep interrupted single-note saves readable across upgrades.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Journal {
     Save(Pending),
+    Delete(PendingDelete),
     Rename(PendingRename),
 }
 
@@ -61,6 +71,10 @@ impl Storage {
         files::directory(&self.root.join("notes"))?;
         let pending = match serde_json::from_str(&raw)? {
             Journal::Save(save) => save,
+            Journal::Delete(delete) => {
+                return self
+                    .finish_delete(current.context("Missing index during deletion")?, delete);
+            }
             Journal::Rename(rename) => {
                 return self.finish_rename(current.context("Missing index during rename")?, rename);
             }
@@ -138,6 +152,72 @@ impl Storage {
         }
         files::remove(&path)?;
         checkpoint("journal removed")
+    }
+
+    pub(super) fn publish_delete(
+        &self,
+        mut index: LibraryIndex,
+        deleted: NoteSummary,
+    ) -> Result<LibraryIndex> {
+        self.read_note(&deleted)?;
+        files::present(&self.transcript_path(&deleted.id))?;
+        let pending = PendingDelete {
+            revision: uuid::Uuid::new_v4().to_string(),
+            previous: index.revision.take(),
+            deleted,
+        };
+        files::replace(
+            &self.root.join("pending.json"),
+            &serde_json::to_vec(&pending)?,
+        )?;
+        index.revision = Some(pending.revision);
+        self.persist_index(&mut index)?;
+        Ok(self.after_commit(index))
+    }
+
+    fn finish_delete(&self, index: &mut LibraryIndex, pending: PendingDelete) -> Result<()> {
+        let n = pending.deleted;
+        let journal = self.root.join("pending.json");
+        ensure!(
+            !n.id.is_empty()
+                && !n.module_id.is_empty()
+                && !pending.revision.is_empty()
+                && pending.previous.as_ref() != Some(&pending.revision),
+            "Invalid deletion journal"
+        );
+        if index.revision == pending.previous {
+            ensure!(
+                index
+                    .notes
+                    .iter()
+                    .any(|s| s.id == n.id && s.module_id == n.module_id),
+                "Missing original note during interrupted deletion"
+            );
+            return files::remove(&journal);
+        }
+        ensure!(
+            index.revision.as_ref() == Some(&pending.revision)
+                && !index.notes.iter().any(|s| slugify(&s.id) == slugify(&n.id)),
+            "Index conflicts with deletion"
+        );
+        let cleanup = (|| -> Result<()> {
+            self.sync_index()?;
+            let path = self.note_path(&n.module_id, &n.id);
+            if files::present(&path)? {
+                self.read_note(&n)?;
+            }
+            checkpoint("delete note")?;
+            files::remove(&path)?;
+            checkpoint("delete transcript")?;
+            files::remove(&self.transcript_path(&n.id))?;
+            files::remove(&journal)
+        })();
+        if let Err(err) = cleanup {
+            index.warning = Some(format!(
+                "Removed from library. Deletion is pending on disk and will retry on next access. {err}"
+            ));
+        }
+        Ok(())
     }
 
     fn finish_rename(&self, index: &mut LibraryIndex, pending: PendingRename) -> Result<()> {
@@ -240,6 +320,7 @@ impl Storage {
         current: Option<LibraryIndex>,
         note: &StudyNote,
         transcript: Option<&str>,
+        target_module: Option<&str>,
     ) -> Result<LibraryIndex> {
         ensure!(!note.id.is_empty(), "Missing note ID");
         let fresh = current.is_none();
@@ -252,7 +333,28 @@ impl Storage {
                 .any(|n| n.id != note.id && slugify(&n.id) == slugify(&note.id)),
             "Note filename collision"
         );
-        let module = ensure_module(&mut index, note.module_code.as_deref(), &note.module_name);
+        let module = target_module.map(str::to_owned).unwrap_or_else(|| {
+            ensure_module(&mut index, note.module_code.as_deref(), &note.module_name)
+        });
+        let folder = index
+            .modules
+            .iter()
+            .find(|m| m.id == module)
+            .context("Unknown module")?;
+        let mut normalized;
+        let note = if note.module_name != folder.name || note.module_code != folder.code {
+            normalized = note.clone();
+            normalized.module_name = folder.name.clone();
+            normalized.module_code = folder.code.clone();
+            &normalized
+        } else {
+            note
+        };
+        if let NoteSource::Panopto { session_id, .. } = &note.source
+            && index.completed.remove(&format!("session:{session_id}"))
+        {
+            index.completed.insert(format!("unassigned:{session_id}"));
+        }
         ensure!(!module.is_empty(), "Missing module ID");
         let source = index.notes.iter().find(|n| n.id == note.id);
         let source_path = source.map(|n| self.note_path(&n.module_id, &n.id));
@@ -460,7 +562,9 @@ mod tests {
             assert!(!dir.path().join("pending.json").exists());
         }
         FAILURE.set("index published");
+        INDEX_READS.set(0);
         let committed = store.rename_module(module, "Renamed").unwrap();
+        assert_eq!(INDEX_READS.get(), 1);
         assert!(committed.warning.is_some());
         let reopened = Storage::at_root(dir.path().into()).unwrap();
         let after = reopened.load_library().unwrap();
@@ -615,12 +719,34 @@ mod tests {
         FAILURE.set("index directory sync");
         let deleted = store.delete_note(&note.id).unwrap();
         assert!(deleted.notes.is_empty());
-        check_visible(deleted);
+        assert!(deleted.warning.is_some());
         assert!(store.note_path(module, &note.id).is_file());
         assert_eq!(
             fs::read_to_string(store.transcript_path(&note.id)).unwrap(),
             "original"
         );
+        check_visible(deleted);
+        assert!(!store.transcript_path(&note.id).exists());
+        assert!(!store.note_path(module, &note.id).exists());
+    }
+
+    #[test]
+    fn deletion_is_restartable() {
+        for step in ["index staged", "delete note", "delete transcript"] {
+            let (_dir, store, index) = rename_fixture(1);
+            let id = &index.notes[0].id;
+            FAILURE.set(step);
+            let deleted = store.delete_note(id);
+            if step == "index staged" {
+                assert!(deleted.is_err());
+                assert!(store.load_note(id).is_ok());
+            } else {
+                assert!(deleted.unwrap().warning.is_some());
+                assert!(store.recover_library().is_err());
+                assert!(store.load_library().unwrap().notes.is_empty());
+                assert!(store.note_files().unwrap().is_empty());
+            }
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Sonora-styled GPUI views for LectureRight (`crates/views`).
 
+mod agent_settings;
 pub mod modals;
 pub mod reader;
 pub mod recap_browser;

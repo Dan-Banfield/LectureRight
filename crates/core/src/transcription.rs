@@ -5,7 +5,6 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -104,8 +103,8 @@ pub async fn prepare_models() -> Result<PathBuf> {
 // Use the text output file so Whisper retains timestamp-based segmentation.
 async fn run_cli(exe: &Path, models: &Path, wav: &Path, prompt: &str) -> Result<String> {
     let temp = tempfile::tempdir()?;
-    let status = Command::new(exe)
-        .arg("-m")
+    let mut cmd = Command::new(exe);
+    cmd.arg("-m")
         .arg(models.join(SMALL))
         .arg("-f")
         .arg(wav)
@@ -122,13 +121,8 @@ async fn run_cli(exe: &Path, models: &Path, wav: &Path, prompt: &str) -> Result<
         .arg("--prompt")
         .arg(prompt)
         .args(["-otxt", "-of"])
-        .arg(temp.path().join("transcript"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await?;
+        .arg(temp.path().join("transcript"));
+    let (status, _) = crate::process::run(&mut cmd, b"", false).await?;
     ensure!(status.success(), "Whisper CLI failed");
     let text = tokio::fs::read_to_string(temp.path().join("transcript.txt")).await?;
     ensure!(!text.trim().is_empty(), "No speech detected");
@@ -136,35 +130,47 @@ async fn run_cli(exe: &Path, models: &Path, wav: &Path, prompt: &str) -> Result<
 }
 
 pub async fn transcribe(models: &Path, wav: &Path, prompt: &str) -> Result<String> {
-    if let Some(cli) = dirs::data_local_dir().map(|dir| dir.join("lectureright/bin/whisper-cli")) {
-        if cli.is_file() {
-            match run_cli(&cli, models, wav, prompt).await {
-                Ok(text) => return Ok(text),
-                Err(err) => eprintln!("Using built-in Whisper after CLI error: {err}"),
-            }
+    // One shared budget, including the optional external CLI and CPU retry.
+    tokio::time::timeout(
+        Duration::from_secs(4 * 3600),
+        transcribe_with(
+            models,
+            wav,
+            prompt,
+            &std::env::current_exe()?,
+            dirs::data_local_dir().map(|dir| dir.join("lectureright/bin/whisper-cli")),
+        ),
+    )
+    .await
+    .context("Whisper transcription timed out")?
+}
+
+async fn transcribe_with(
+    models: &Path,
+    wav: &Path,
+    prompt: &str,
+    exe: &Path,
+    cli: Option<PathBuf>,
+) -> Result<String> {
+    if let Some(cli) = cli
+        && cli.is_file()
+    {
+        match run_cli(&cli, models, wav, prompt).await {
+            Ok(text) => return Ok(text),
+            Err(err) => eprintln!("Using built-in Whisper after CLI error: {err}"),
         }
     }
-    let exe = std::env::current_exe()?;
+
     for backend in ["vulkan", "cpu"] {
-        let mut child = Command::new(&exe)
-            .arg(WORKER)
-            .arg(models)
-            .arg(wav)
-            .arg(backend)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(prompt.as_bytes())
-            .await?;
-        let out = child.wait_with_output().await?;
-        if out.status.success() {
-            let text = String::from_utf8(out.stdout)?;
+        let mut cmd = Command::new(exe);
+        cmd.arg(WORKER).arg(models).arg(wav).arg(backend);
+        let (status, out) = match crate::process::run(&mut cmd, prompt.as_bytes(), true).await {
+            Ok(output) => output,
+            Err(_) if backend == "vulkan" => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if status.success() {
+            let text = String::from_utf8(out)?;
             ensure!(!text.trim().is_empty(), "No speech detected in the lecture");
             return Ok(text);
         }
@@ -240,6 +246,64 @@ pub fn worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_transcription_reaps_worker_without_retrying() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("worker");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+echo "$$ $4" >> "$2/started"
+exec sleep 60
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = tmp.path().join("started");
+        let dir = tmp.path().to_owned();
+        let task =
+            tokio::spawn(async move { transcribe_with(&dir, &dir, "fixture", &exe, None).await });
+        let started = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(&marker).unwrap_or_default();
+                if text.ends_with("vulkan\n") {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let pid = started.split_whitespace().next().unwrap();
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while proc.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), started);
+    }
+
+    #[tokio::test]
+    async fn gpu_failure_retries_on_cpu_with_private_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("worker");
+        std::fs::write(&exe, "#!/bin/sh\n[ \"$4\" = cpu ] || exit 1\ncat").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            transcribe_with(tmp.path(), tmp.path(), "fixture", &exe, None)
+                .await
+                .unwrap(),
+            "fixture"
+        );
+    }
 
     #[test]
     fn prompt_uses_only_relevant_vocabulary() {

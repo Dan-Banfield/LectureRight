@@ -74,6 +74,9 @@ pub struct Theme {
 }
 
 impl Global for Theme {}
+#[derive(Default)]
+struct FadeEpoch(u64);
+impl Global for FadeEpoch {}
 
 fn hex(value: u32) -> Hsla {
     rgba(value).into()
@@ -268,7 +271,12 @@ impl Theme {
 
     /// Animate the global Theme from its current state to `target` over 320ms (ease-out cubic).
     pub fn fade(target: Theme, cx: &mut App) {
-        if cx.reduce_motion() {
+        Self::apply(target, true, cx)
+    }
+    pub fn apply(target: Theme, animate: bool, cx: &mut App) {
+        let epoch = cx.try_global::<FadeEpoch>().map_or(1, |e| e.0 + 1);
+        cx.set_global(FadeEpoch(epoch));
+        if !animate || cx.reduce_motion() {
             cx.set_global(target);
             cx.refresh_windows();
             return;
@@ -288,12 +296,16 @@ impl Theme {
                     from.lerp(&target, eased)
                 };
 
-                cx.update(|cx| {
+                let current = cx.update(|cx| {
+                    if cx.global::<FadeEpoch>().0 != epoch {
+                        return false;
+                    }
                     cx.set_global(step);
                     cx.refresh_windows();
+                    true
                 });
 
-                if raw >= 1.0 {
+                if !current || raw >= 1.0 {
                     break;
                 }
                 cx.background_executor()

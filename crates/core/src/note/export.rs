@@ -1,6 +1,8 @@
 //! Clean portable Markdown exporter for `StudyNote`.
 
-use crate::note::ast::{FlowDirection, InlineSpan, ListItem, NodeShape, NoteBlock, StudyNote};
+use crate::note::ast::{
+    EdgeStyle, FlowDirection, InlineSpan, ListItem, NodeShape, NoteBlock, StudyNote,
+};
 
 pub fn to_markdown(note: &StudyNote) -> String {
     let mut out = String::new();
@@ -16,6 +18,9 @@ pub fn to_markdown(note: &StudyNote) -> String {
     out.push_str(&meta_parts.join(" · "));
     out.push_str("\n\n");
 
+    if note.partial_coverage {
+        out.push_str("> **Partial coverage.** The AI received only part of the lecture. Review the full cached transcript.\n\n");
+    }
     render_summary(note, &mut out);
 
     if !note.glossary.is_empty() {
@@ -77,6 +82,81 @@ fn render_summary(note: &StudyNote, out: &mut String) {
     }
 }
 
+fn delimiter(text: &str, min: usize) -> String {
+    let longest = text
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    "`".repeat(min.max(longest + 1))
+}
+
+fn table_row(row: &[String]) -> String {
+    row.iter()
+        .map(|cell| {
+            let mut out = String::new();
+            let mut slashes = 0;
+            for c in cell.replace("\r\n", "\n").chars() {
+                if c == '|' && slashes % 2 == 0 {
+                    out.push('\\');
+                }
+                if matches!(c, '\n' | '\r') {
+                    out.push_str("<br>")
+                } else {
+                    out.push(c)
+                }
+                slashes = if c == '\\' { slashes + 1 } else { 0 };
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+// Mermaid reserves words such as "end" and interprets punctuation as syntax.
+// Use one reversible namespace for unsafe IDs, including the prefix itself.
+fn mermaid_id(id: &str) -> String {
+    if id.starts_with("lr_")
+        || !id.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || matches!(
+            id.to_ascii_lowercase().as_str(),
+            "end"
+                | "graph"
+                | "flowchart"
+                | "subgraph"
+                | "direction"
+                | "class"
+                | "style"
+                | "click"
+                | "default"
+        )
+    {
+        use std::fmt::Write;
+        let mut out = String::from("lr_");
+        for b in id.bytes() {
+            write!(out, "{b:02x}").unwrap();
+        }
+        out
+    } else {
+        id.into()
+    }
+}
+
+fn mermaid_label(label: &str) -> String {
+    let mut out = String::new();
+    for c in label.replace("\r\n", "\n").chars() {
+        match c {
+            '\n' | '\r' => out.push_str("<br/>"),
+            '"' | '|' | '#' | '<' | '>' | '`' | '&' | '\\' => {
+                out.push_str(&format!("#{};", c as u32))
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn render_block(block: &NoteBlock, out: &mut String) {
     match block {
         NoteBlock::Heading { level, text, .. } => {
@@ -112,7 +192,9 @@ fn render_block(block: &NoteBlock, out: &mut String) {
             if let Some(cap) = caption {
                 out.push_str(&format!("*{cap}*\n"));
             }
-            out.push_str(&format!("```{language}\n{code}\n```\n"));
+            let fence = delimiter(code, 3);
+            let language = language.replace(['`', '\n', '\r'], "");
+            out.push_str(&format!("{fence}{language}\n{code}\n{fence}\n"));
         }
         NoteBlock::MathBlock {
             latex,
@@ -156,17 +238,27 @@ fn render_block(block: &NoteBlock, out: &mut String) {
                 };
                 out.push_str(&format!(
                     "    {}{}\"{}\"{}\n",
-                    n.id,
+                    mermaid_id(&n.id),
                     l,
-                    text.replace('"', "'"),
+                    mermaid_label(&text),
                     r
                 ));
             }
             for e in edges {
-                match &e.label {
-                    Some(lbl) => out.push_str(&format!("    {} -->|{}| {}\n", e.from, lbl, e.to)),
-                    None => out.push_str(&format!("    {} --> {}\n", e.from, e.to)),
-                }
+                let arrow = match e.style {
+                    EdgeStyle::Solid => "-->",
+                    EdgeStyle::Dashed => "-.->",
+                };
+                let label = e
+                    .label
+                    .as_ref()
+                    .map(|text| format!("|\"{}\"|", mermaid_label(text)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "    {} {arrow}{label} {}\n",
+                    mermaid_id(&e.from),
+                    mermaid_id(&e.to)
+                ));
             }
             out.push_str("```\n");
             if let Some(cap) = caption {
@@ -182,12 +274,12 @@ fn render_block(block: &NoteBlock, out: &mut String) {
                 out.push_str(&format!("*{cap}*\n\n"));
             }
             if !headers.is_empty() {
-                out.push_str(&format!("| {} |\n", headers.join(" | ")));
+                out.push_str(&format!("| {} |\n", table_row(headers)));
                 let sep = vec!["---"; headers.len()].join(" | ");
                 out.push_str(&format!("| {sep} |\n"));
             }
             for row in rows {
-                out.push_str(&format!("| {} |\n", row.join(" | ")));
+                out.push_str(&format!("| {} |\n", table_row(row)));
             }
         }
         NoteBlock::Timeline { title, steps } => {
@@ -223,7 +315,18 @@ pub fn render_spans(spans: &[InlineSpan]) -> String {
             InlineSpan::Text(t) => s.push_str(t),
             InlineSpan::Bold(t) => s.push_str(&format!("**{t}**")),
             InlineSpan::Italic(t) => s.push_str(&format!("*{t}*")),
-            InlineSpan::Code(t) => s.push_str(&format!("`{t}`")),
+            InlineSpan::Code(t) => {
+                let fence = delimiter(t, 1);
+                let pad = if t.starts_with('`')
+                    || t.ends_with('`')
+                    || (t.starts_with(' ') && t.ends_with(' ') && !t.trim().is_empty())
+                {
+                    " "
+                } else {
+                    ""
+                };
+                s.push_str(&format!("{fence}{pad}{t}{pad}{fence}"));
+            }
             InlineSpan::Math(t) => s.push_str(&format!("${t}$")),
             InlineSpan::Highlight(t) => s.push_str(&format!("=={t}==")),
         }
@@ -235,6 +338,39 @@ pub fn render_spans(spans: &[InlineSpan]) -> String {
 mod tests {
     use super::*;
     use crate::note::ast::sample_study_note;
+
+    #[test]
+    fn escapes_only_the_relevant_context() {
+        assert_eq!(
+            render_spans(&[
+                InlineSpan::Code("`a``".into()),
+                InlineSpan::Math("x|y".into())
+            ]),
+            "``` `a`` ```$x|y$"
+        );
+        assert_eq!(
+            table_row(&["a|b\r\nc".into(), r"x\|y".into()]),
+            r"a\|b<br>c | x\|y"
+        );
+        let mut out = String::new();
+        render_block(
+            &NoteBlock::CodeBlock {
+                language: "rust".into(),
+                code: "a\n```\nb".into(),
+                caption: None,
+            },
+            &mut out,
+        );
+        assert_eq!(out, "````rust\na\n```\nb\n````\n");
+        let block:NoteBlock=serde_json::from_value(serde_json::json!({
+            "type":"diagram","nodes":[{"id":"end","label":"a\"b"},{"id":"a b","label":"x"}],
+            "edges":[{"from":"end","to":"a b","label":"x|y","style":"dashed"},{"from":"a b","to":"end"}]
+        })).unwrap();
+        render_block(&block, &mut out);
+        assert!(out.contains("a#34;b"));
+        assert!(out.contains("lr_656e64 -.->|\"x#124;y\"| lr_612062"));
+        assert!(out.contains("lr_612062 --> lr_656e64"));
+    }
 
     #[test]
     fn reading_time_rounds_up_and_excludes_reference_material() {
