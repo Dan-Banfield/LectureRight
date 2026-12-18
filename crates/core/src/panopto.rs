@@ -86,7 +86,11 @@ impl PanoptoSession {
         }
         self.cookie_header
             .split(';')
-            .filter_map(|pair| pair.trim().split_once('=').map(|(k, _)| k.trim().to_string()))
+            .filter_map(|pair| {
+                pair.trim()
+                    .split_once('=')
+                    .map(|(k, _)| k.trim().to_string())
+            })
             .collect()
     }
 }
@@ -166,7 +170,10 @@ impl PanoptoClient {
         let cookie_val = HeaderValue::from_str(&self.session.cookie_header)
             .map_err(|e| PanoptoError::Parse(format!("Invalid cookie header: {e}")))?;
         headers.insert(COOKIE, cookie_val);
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/plain, */*"),
+        );
         if let Some(csrf) = self.session.csrf_token() {
             if let Ok(val) = HeaderValue::from_str(&csrf) {
                 headers.insert("X-CSRF-Token", val);
@@ -210,7 +217,10 @@ impl PanoptoClient {
         });
 
         let mut headers = self.base_headers()?;
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
 
         let resp = self
             .http
@@ -268,9 +278,8 @@ impl PanoptoClient {
                 &json_str(item, "SessionName").unwrap_or_else(|| "Untitled Lecture".into()),
             );
             let fid = json_str(item, "FolderID").unwrap_or_else(|| "general".into());
-            let raw_folder = search_label(
-                &json_str(item, "FolderName").unwrap_or_else(|| "General".into()),
-            );
+            let raw_folder =
+                search_label(&json_str(item, "FolderName").unwrap_or_else(|| "General".into()));
             let (module_code, module_name) = normalize_module_name(&raw_folder);
             let duration_seconds = item
                 .get("Duration")
@@ -330,7 +339,10 @@ impl PanoptoClient {
             self.session.host
         );
         let mut headers = self.base_headers()?;
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
         let resp = self
             .http
             .post(&url)
@@ -597,24 +609,22 @@ pub fn normalize_module_name(raw: &str) -> (Option<String>, String) {
 
 fn strip_academic_year_prefix(s: &str) -> String {
     static YEAR_PREFIX: OnceLock<Regex> = OnceLock::new();
-    let re = YEAR_PREFIX
-        .get_or_init(|| Regex::new(r"^\s*\d{4}[-/]\d{2,4}\s*[-–—:]?\s*").unwrap());
+    let re = YEAR_PREFIX.get_or_init(|| Regex::new(r"^\s*\d{4}[-/]\d{2,4}\s*[-–—:]?\s*").unwrap());
     re.replace(s, "").trim().to_string()
 }
 
 fn strip_academic_year_suffix(s: &str) -> String {
     static YEAR_SUFFIX: OnceLock<Regex> = OnceLock::new();
-    let re = YEAR_SUFFIX
-        .get_or_init(|| Regex::new(r"\s*\(?\s*\d{4}[-/]\d{2,4}\s*\)?\s*$").unwrap());
+    let re =
+        YEAR_SUFFIX.get_or_init(|| Regex::new(r"\s*\(?\s*\d{4}[-/]\d{2,4}\s*\)?\s*$").unwrap());
     re.replace(s, "").trim().to_string()
 }
 
 /// Parse SRT, WebVTT, or plain transcript text into cleaned segments + deduplicated prose.
 pub fn parse_transcript_text(raw: &str) -> Transcript {
     static TIMESTAMP_RE: OnceLock<Regex> = OnceLock::new();
-    let ts_re = TIMESTAMP_RE.get_or_init(|| {
-        Regex::new(r"(?m)^(\d{1,2}:)?(\d{2}):(\d{2})[.,]\d{3}\s*-->\s*").unwrap()
-    });
+    let ts_re = TIMESTAMP_RE
+        .get_or_init(|| Regex::new(r"(?m)^(\d{1,2}:)?(\d{2}):(\d{2})[.,]\d{3}\s*-->\s*").unwrap());
 
     if !ts_re.is_match(raw) {
         let cleaned = raw
@@ -804,11 +814,14 @@ mod tests {
                  "StreamHttpUrl":"https://media.example/audio.m3u8"}
             ]
         });
-        assert_eq!(audio_sources(&delivery), [
-            "https://media.example/audio.m3u8",
-            "https://media.example/podcast.mp4",
-            "https://media.example/slides",
-        ]);
+        assert_eq!(
+            audio_sources(&delivery),
+            [
+                "https://media.example/audio.m3u8",
+                "https://media.example/podcast.mp4",
+                "https://media.example/slides",
+            ]
+        );
     }
 
     #[test]
@@ -866,12 +879,15 @@ Edge weights must be non-negative.
 ";
         let tr = parse_transcript_text(srt);
         assert_eq!(tr.segments.len(), 3);
-        assert!(tr.plain_text.contains("Today we cover Dijkstra's algorithm."));
-        assert_eq!(
-            tr.plain_text.matches("Dijkstra's algorithm").count(),
-            1
+        assert!(
+            tr.plain_text
+                .contains("Today we cover Dijkstra's algorithm.")
         );
-        assert!(tr.plain_text.contains("\n\nEdge weights must be non-negative."));
+        assert_eq!(tr.plain_text.matches("Dijkstra's algorithm").count(), 1);
+        assert!(
+            tr.plain_text
+                .contains("\n\nEdge weights must be non-negative.")
+        );
     }
 
     #[test]

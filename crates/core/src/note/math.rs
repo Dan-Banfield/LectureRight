@@ -63,8 +63,8 @@ fn node_to_unicode(node: &MathNode) -> String {
         MathNode::Row(items) => items.iter().map(node_to_unicode).collect::<String>(),
         MathNode::Text(s) | MathNode::Identifier(s) | MathNode::Number(s) => s.clone(),
         MathNode::Operator(op) => match op.as_str() {
-            "=" | "+" | "−" | "≤" | "≥" | "≠" | "≈" | "∈" | "∉" | "⊂" | "⊆" | "∪" | "∩"
-            | "→" | "⇒" | "↔" | "⇔" | "×" | "·" | "±" | "↦" | "⇝" | "<" | ">" => {
+            "=" | "+" | "−" | "≤" | "≥" | "≠" | "≈" | "∈" | "∉" | "⊂" | "⊆" | "∪" | "∩" | "→"
+            | "⇒" | "↔" | "⇔" | "×" | "·" | "±" | "↦" | "⇝" | "<" | ">" => {
                 format!(" {op} ")
             }
             "," | ";" => format!("{op} "),
@@ -354,10 +354,7 @@ impl<'a> Parser<'a> {
     fn parse_raw_braced(&mut self) -> String {
         self.skip_ws();
         if self.peek() != Some('{') {
-            return self
-                .next_char()
-                .map(|c| c.to_string())
-                .unwrap_or_default();
+            return self.next_char().map(|c| c.to_string()).unwrap_or_default();
         }
         self.next_char();
         let start = self.pos;
@@ -445,8 +442,12 @@ impl<'a> Parser<'a> {
 
         match cmd {
             "frac" | "dfrac" | "tfrac" => {
-                let num = self.parse_braced_group().unwrap_or(MathNode::Text(String::new()));
-                let den = self.parse_braced_group().unwrap_or(MathNode::Text(String::new()));
+                let num = self
+                    .parse_braced_group()
+                    .unwrap_or(MathNode::Text(String::new()));
+                let den = self
+                    .parse_braced_group()
+                    .unwrap_or(MathNode::Text(String::new()));
                 Some(MathNode::Frac {
                     num: Box::new(num),
                     den: Box::new(den),
@@ -464,7 +465,9 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let body = self.parse_braced_group().unwrap_or(MathNode::Text(String::new()));
+                let body = self
+                    .parse_braced_group()
+                    .unwrap_or(MathNode::Text(String::new()));
                 Some(MathNode::Sqrt {
                     index,
                     body: Box::new(body),

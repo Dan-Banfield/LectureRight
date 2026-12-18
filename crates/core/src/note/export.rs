@@ -1,8 +1,6 @@
 //! Clean portable Markdown exporter for `StudyNote`.
 
-use crate::note::ast::{
-    FlowDirection, InlineSpan, ListItem, NodeShape, NoteBlock, StudyNote,
-};
+use crate::note::ast::{FlowDirection, InlineSpan, ListItem, NodeShape, NoteBlock, StudyNote};
 
 pub fn to_markdown(note: &StudyNote) -> String {
     let mut out = String::new();
@@ -31,7 +29,12 @@ pub fn to_markdown(note: &StudyNote) -> String {
     if !note.self_check.is_empty() {
         out.push_str("## Self-Check Questions\n\n");
         for (i, q) in note.self_check.iter().enumerate() {
-            out.push_str(&format!("{}. **{}**\n   > {}\n\n", i + 1, q.question, q.answer));
+            out.push_str(&format!(
+                "{}. **{}**\n   > {}\n\n",
+                i + 1,
+                q.question,
+                q.answer
+            ));
         }
     }
 
@@ -151,7 +154,13 @@ fn render_block(block: &NoteBlock, out: &mut String) {
                     NodeShape::Data => ("[/", "/]"),
                     NodeShape::Process | NodeShape::Highlight => ("[", "]"),
                 };
-                out.push_str(&format!("    {}{}\"{}\"{}\n", n.id, l, text.replace('"', "'"), r));
+                out.push_str(&format!(
+                    "    {}{}\"{}\"{}\n",
+                    n.id,
+                    l,
+                    text.replace('"', "'"),
+                    r
+                ));
             }
             for e in edges {
                 match &e.label {

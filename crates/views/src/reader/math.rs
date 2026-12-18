@@ -132,8 +132,29 @@ fn render_node(node: &MathNode, theme: &Theme, size: f32) -> AnyElement {
         MathNode::Operator(op) => {
             let spaced = matches!(
                 op.as_str(),
-                "=" | "+" | "−" | "≤" | "≥" | "≠" | "≈" | "∈" | "∉" | "⊂" | "⊆" | "∪" | "∩"
-                    | "→" | "⇒" | "↔" | "⇔" | "×" | "·" | "±" | "↦" | "⇝" | "<" | ">"
+                "=" | "+"
+                    | "−"
+                    | "≤"
+                    | "≥"
+                    | "≠"
+                    | "≈"
+                    | "∈"
+                    | "∉"
+                    | "⊂"
+                    | "⊆"
+                    | "∪"
+                    | "∩"
+                    | "→"
+                    | "⇒"
+                    | "↔"
+                    | "⇔"
+                    | "×"
+                    | "·"
+                    | "±"
+                    | "↦"
+                    | "⇝"
+                    | "<"
+                    | ">"
             );
             div()
                 .text_size(px(clamped))
@@ -219,12 +240,7 @@ fn render_node(node: &MathNode, theme: &Theme, size: f32) -> AnyElement {
                             .child(render_node(idx, theme, idx_size)),
                     )
                 })
-                .child(
-                    div()
-                        .text_size(px(clamped * 1.15))
-                        .mr(px(1.0))
-                        .child("√"),
-                )
+                .child(div().text_size(px(clamped * 1.15)).mr(px(1.0)).child("√"))
                 .child(
                     div()
                         .border_t_1()
@@ -256,11 +272,7 @@ fn render_node(node: &MathNode, theme: &Theme, size: f32) -> AnyElement {
                 .when_some(upper.as_deref(), |col, u| {
                     col.child(div().mb(px(1.0)).child(render_node(u, theme, limit_size)))
                 })
-                .child(
-                    div()
-                        .text_size(px(op_size))
-                        .child(symbol.clone()),
-                )
+                .child(div().text_size(px(op_size)).child(symbol.clone()))
                 .when_some(lower.as_deref(), |col, l| {
                     col.child(div().mt(px(1.0)).child(render_node(l, theme, limit_size)))
                 })

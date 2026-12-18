@@ -110,9 +110,8 @@ impl RenderOnce for Card {
         let overrides = std::mem::take(self.base.style());
         let theme = cx.theme().clone();
 
-        let glow = window.use_keyed_state((self.id.clone(), "card-glow"), cx, |_, _| {
-            Glow::default()
-        });
+        let glow =
+            window.use_keyed_state((self.id.clone(), "card-glow"), cx, |_, _| Glow::default());
         let press = window.use_keyed_state((self.id.clone(), "card-press"), cx, |_, _| {
             PressState::new(PRESS_SCALE_CARD)
         });
@@ -214,7 +213,14 @@ impl RenderOnce for Card {
                     }),
             )
             .when_some(self.trailing, |d, trailing| {
-                d.child(div().flex_shrink_0().flex().items_center().gap(px(8.0)).child(trailing))
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(trailing),
+                )
             });
 
         el.style().refine(&overrides);

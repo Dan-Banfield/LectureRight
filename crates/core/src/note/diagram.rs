@@ -229,12 +229,18 @@ pub fn layout_with_labels(
 
     // Leave a visible connector and arrowhead on either side of each pill.
     let mut gaps = vec![LAYER_GAP_X; layers.len()];
-    let widths: Vec<_> = valid_edges.iter().map(|&(u, v, edge)| {
-        let width = edge.label.as_deref().map_or(0.0, |s| (measure(s) + 18.0).max(34.0));
-        let gap = &mut gaps[layer[u].min(layer[v])];
-        *gap = gap.max(width + 36.0);
-        width
-    }).collect();
+    let widths: Vec<_> = valid_edges
+        .iter()
+        .map(|&(u, v, edge)| {
+            let width = edge
+                .label
+                .as_deref()
+                .map_or(0.0, |s| (measure(s) + 18.0).max(34.0));
+            let gap = &mut gaps[layer[u].min(layer[v])];
+            *gap = gap.max(width + 36.0);
+            width
+        })
+        .collect();
 
     // On a fork, place each pill over its child. On a join, use the parent.
     // Reserve that space in the row without stretching the node itself.
@@ -268,10 +274,7 @@ pub fn layout_with_labels(
             let max_row_w = layer_widths.iter().copied().fold(0.0_f32, f32::max);
             let mut y = PADDING;
             for (l_idx, row) in layers.iter().enumerate() {
-                let row_h = row
-                    .iter()
-                    .map(|&i| dims[i].1)
-                    .fold(NODE_BASE_H, f32::max);
+                let row_h = row.iter().map(|&i| dims[i].1).fold(NODE_BASE_H, f32::max);
                 let mut x = PADDING + (max_row_w - layer_widths[l_idx]) * 0.5;
                 for &idx in row {
                     let (w, h) = dims[idx];
@@ -304,10 +307,7 @@ pub fn layout_with_labels(
             let max_col_h = col_heights.iter().copied().fold(0.0_f32, f32::max);
             let mut x = PADDING;
             for (l_idx, col) in layers.iter().enumerate() {
-                let col_w = col
-                    .iter()
-                    .map(|&i| dims[i].0)
-                    .fold(NODE_MIN_W, f32::max);
+                let col_w = col.iter().map(|&i| dims[i].0).fold(NODE_MIN_W, f32::max);
                 let mut y = PADDING + (max_col_h - col_heights[l_idx]) * 0.5;
                 for &idx in col {
                     let (w, h) = dims[idx];
@@ -375,8 +375,14 @@ pub fn layout_with_labels(
                 };
                 vec![
                     p0,
-                    Point2 { x: gutter_x, y: p0.y },
-                    Point2 { x: gutter_x, y: p3.y },
+                    Point2 {
+                        x: gutter_x,
+                        y: p0.y,
+                    },
+                    Point2 {
+                        x: gutter_x,
+                        y: p3.y,
+                    },
                     p3,
                 ]
             }
@@ -414,8 +420,14 @@ pub fn layout_with_labels(
                 };
                 vec![
                     p0,
-                    Point2 { x: p0.x, y: gutter_y },
-                    Point2 { x: p3.x, y: gutter_y },
+                    Point2 {
+                        x: p0.x,
+                        y: gutter_y,
+                    },
+                    Point2 {
+                        x: p3.x,
+                        y: gutter_y,
+                    },
                     p3,
                 ]
             }
@@ -459,7 +471,12 @@ pub fn layout_with_labels(
             node.x -= left;
         }
         for edge in &mut laid_edges {
-            for point in edge.points.iter_mut().chain(&mut edge.arrow_head).chain(&mut edge.label_pos) {
+            for point in edge
+                .points
+                .iter_mut()
+                .chain(&mut edge.arrow_head)
+                .chain(&mut edge.label_pos)
+            {
                 point.x -= left;
             }
         }
@@ -476,12 +493,7 @@ fn find_back_edges(n: usize, adj: &[Vec<usize>]) -> HashSet<(usize, usize)> {
     let mut color = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = done
     let mut back = HashSet::new();
 
-    fn dfs(
-        u: usize,
-        adj: &[Vec<usize>],
-        color: &mut [u8],
-        back: &mut HashSet<(usize, usize)>,
-    ) {
+    fn dfs(u: usize, adj: &[Vec<usize>], color: &mut [u8], back: &mut HashSet<(usize, usize)>) {
         color[u] = 1;
         for &v in &adj[u] {
             if color[v] == 1 {
@@ -545,11 +557,7 @@ fn midpoint_of_polyline(points: &[Point2]) -> Point2 {
     let mut acc = 0.0;
     for (i, &len) in seg_lens.iter().enumerate() {
         if acc + len >= half {
-            let t = if len > 0.001 {
-                (half - acc) / len
-            } else {
-                0.5
-            };
+            let t = if len > 0.001 { (half - acc) / len } else { 0.5 };
             let a = points[i];
             let b = points[i + 1];
             return Point2 {
@@ -594,20 +602,24 @@ mod tests {
 
     #[test]
     fn fork_and_join_labels_stay_on_separate_branches() {
-        let nodes = ["Web App Operations", "Framework Mechanisms", "Developer Decisions"]
-            .map(|name| DiagramNode {
-                id: name.into(),
-                label: name.into(),
-                sublabel: None,
-                shape: if name == "Developer Decisions" {
-                    NodeShape::Decision
-                } else {
-                    NodeShape::Process
-                },
-            });
+        let nodes = [
+            "Web App Operations",
+            "Framework Mechanisms",
+            "Developer Decisions",
+        ]
+        .map(|name| DiagramNode {
+            id: name.into(),
+            label: name.into(),
+            sublabel: None,
+            shape: if name == "Developer Decisions" {
+                NodeShape::Decision
+            } else {
+                NodeShape::Process
+            },
+        });
         for join in [false, true] {
-            let edges = [(1, "Automated plumbing"), (2, "Requires active thinking")]
-                .map(|(i, label)| {
+            let edges =
+                [(1, "Automated plumbing"), (2, "Requires active thinking")].map(|(i, label)| {
                     let (from, to) = if join { (i, 0) } else { (0, i) };
                     DiagramEdge {
                         from: nodes[from].id.clone(),
@@ -617,7 +629,8 @@ mod tests {
                     }
                 });
             for direction in [FlowDirection::TopDown, FlowDirection::LeftRight] {
-                let graph = layout_with_labels(&nodes, &edges, direction, |s| s.len() as f32 * 10.0);
+                let graph =
+                    layout_with_labels(&nodes, &edges, direction, |s| s.len() as f32 * 10.0);
                 let a = &graph.edges[0];
                 let b = &graph.edges[1];
                 let p = a.label_pos.unwrap();
@@ -637,13 +650,18 @@ mod tests {
 
     #[test]
     fn architecture_labels_fit_outside_nodes_in_both_directions() {
-        let nodes = ["Client / Browser", "Web Framework", "Application Logic", "Database"]
-            .map(|name| DiagramNode {
-                id: name.into(),
-                label: name.into(),
-                sublabel: Some("Layer".into()),
-                shape: NodeShape::Process,
-            });
+        let nodes = [
+            "Client / Browser",
+            "Web Framework",
+            "Application Logic",
+            "Database",
+        ]
+        .map(|name| DiagramNode {
+            id: name.into(),
+            label: name.into(),
+            sublabel: Some("Layer".into()),
+            shape: NodeShape::Process,
+        });
         let edges = [
             (0, 1, "HTTP Request"),
             (1, 2, "Dispatches handler"),
@@ -651,7 +669,8 @@ mod tests {
             (1, 0, "HTTP Response"),
             (2, 1, "Output"),
             (3, 2, "Data"),
-        ].map(|(from, to, label)| DiagramEdge {
+        ]
+        .map(|(from, to, label)| DiagramEdge {
             from: nodes[from].id.clone(),
             to: nodes[to].id.clone(),
             label: Some(label.into()),
@@ -668,9 +687,13 @@ mod tests {
                 assert!(pos.y >= 10.0 && pos.y + 10.0 <= graph.height);
                 for node in &graph.nodes {
                     assert!(
-                        right < node.x || left > node.x + node.width
-                            || pos.y + 10.0 < node.y || pos.y - 10.0 > node.y + node.height,
-                        "{direction:?}: {:?} overlaps {}", edge.label, node.label
+                        right < node.x
+                            || left > node.x + node.width
+                            || pos.y + 10.0 < node.y
+                            || pos.y - 10.0 > node.y + node.height,
+                        "{direction:?}: {:?} overlaps {}",
+                        edge.label,
+                        node.label
                     );
                 }
             }
@@ -680,10 +703,25 @@ mod tests {
     #[test]
     fn supports_left_right_direction() {
         let nodes = vec![
-            DiagramNode { id: "a".into(), label: "Input".into(), sublabel: None, shape: NodeShape::StartEnd },
-            DiagramNode { id: "b".into(), label: "Process".into(), sublabel: None, shape: NodeShape::Process },
+            DiagramNode {
+                id: "a".into(),
+                label: "Input".into(),
+                sublabel: None,
+                shape: NodeShape::StartEnd,
+            },
+            DiagramNode {
+                id: "b".into(),
+                label: "Process".into(),
+                sublabel: None,
+                shape: NodeShape::Process,
+            },
         ];
-        let edges = vec![DiagramEdge { from: "a".into(), to: "b".into(), label: Some("data".into()), style: EdgeStyle::Solid }];
+        let edges = vec![DiagramEdge {
+            from: "a".into(),
+            to: "b".into(),
+            label: Some("data".into()),
+            style: EdgeStyle::Solid,
+        }];
         let graph = layout_diagram(&nodes, &edges, FlowDirection::LeftRight);
         assert!(graph.nodes[1].x > graph.nodes[0].x);
     }

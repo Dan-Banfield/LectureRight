@@ -4,8 +4,7 @@
 
 use gpui::{
     App, FontWeight, InteractiveElement, IntoElement, ParentElement, PathBuilder,
-    StatefulInteractiveElement, Styled, canvas, div, point,
-    prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement, Styled, canvas, div, point, prelude::FluentBuilder as _, px,
 };
 use lectureright_core::note::{
     DiagramEdge, DiagramKind, DiagramNode, EdgeStyle, FlowDirection, NodeShape, Point2,
@@ -91,14 +90,7 @@ pub fn render_diagram_block(
                         EdgeStyle::Dashed => {
                             for seg in edge.points.windows(2) {
                                 paint_dashed_segment(
-                                    ox,
-                                    oy,
-                                    seg[0],
-                                    seg[1],
-                                    6.0,
-                                    4.5,
-                                    color,
-                                    window,
+                                    ox, oy, seg[0], seg[1], 6.0, 4.5, color, window,
                                 );
                             }
                         }
@@ -163,11 +155,31 @@ pub fn render_diagram_block(
         .child(vector_layer)
         .children(graph.nodes.iter().map(|node| {
             let (bg, border, radius, border_w) = match node.shape {
-                NodeShape::StartEnd => (theme.background, theme.foreground.opacity(0.6), px(999.0), true),
+                NodeShape::StartEnd => (
+                    theme.background,
+                    theme.foreground.opacity(0.6),
+                    px(999.0),
+                    true,
+                ),
                 NodeShape::Process => (theme.background, theme.border, theme.radius, true),
-                NodeShape::Decision => (gpui::Hsla::transparent_black(), gpui::Hsla::transparent_black(), px(0.0), false),
-                NodeShape::Data => (theme.table_active, theme.table_active_border.opacity(0.7), px(4.0), true),
-                NodeShape::Highlight => (theme.primary.opacity(0.10), theme.foreground.opacity(0.75), theme.radius, true),
+                NodeShape::Decision => (
+                    gpui::Hsla::transparent_black(),
+                    gpui::Hsla::transparent_black(),
+                    px(0.0),
+                    false,
+                ),
+                NodeShape::Data => (
+                    theme.table_active,
+                    theme.table_active_border.opacity(0.7),
+                    px(4.0),
+                    true,
+                ),
+                NodeShape::Highlight => (
+                    theme.primary.opacity(0.10),
+                    theme.foreground.opacity(0.75),
+                    theme.radius,
+                    true,
+                ),
             };
 
             div()

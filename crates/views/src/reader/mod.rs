@@ -93,7 +93,9 @@ pub fn render_note_reader(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .when(!reader_mode, |bar| bar.children(toggle.take().map(Button::ghost)))
+                .when(!reader_mode, |bar| {
+                    bar.children(toggle.take().map(Button::ghost))
+                })
                 .when_some(
                     st.library.notes.iter().find(|n| n.id == note_id),
                     |bar, summary| {
@@ -318,7 +320,11 @@ pub fn render_note_reader(
             .flex_col()
             .gap(px(4.0))
             .children(toggle.take().map(|button| {
-                div().flex_none().px(px(8.0)).pb(px(12.0)).child(button.large())
+                div()
+                    .flex_none()
+                    .px(px(8.0))
+                    .pb(px(12.0))
+                    .child(button.large())
             }))
             .child(
                 div()

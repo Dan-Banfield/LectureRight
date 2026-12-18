@@ -11,7 +11,6 @@ pub fn render_title_bar(app_state: &Entity<AppState>, cx: &App) -> impl IntoElem
     let theme = cx.theme().clone();
     let st = app_state.read(cx);
 
-
     let st_sidebar = app_state.clone();
     let st_quick = app_state.clone();
     let st_settings = app_state.clone();

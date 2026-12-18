@@ -112,14 +112,8 @@ pub async fn generate_study_note(
     let schema_path = write_temp_schema_file()?;
     let prompt = build_distillation_prompt(request);
 
-    let first_attempt = run_agy_once(
-        agy_binary,
-        model,
-        &schema_path,
-        &prompt,
-        &mut cancel_rx,
-    )
-    .await;
+    let first_attempt =
+        run_agy_once(agy_binary, model, &schema_path, &prompt, &mut cancel_rx).await;
 
     let payload = match first_attempt {
         Ok(raw) => match parse_generated_payload(&raw) {
@@ -160,9 +154,7 @@ pub async fn generate_study_note(
     let module_name = if !request.module_name.trim().is_empty() {
         request.module_name.clone()
     } else {
-        payload
-            .module_name
-            .unwrap_or_else(|| "General".to_string())
+        payload.module_name.unwrap_or_else(|| "General".to_string())
     };
 
     Ok(StudyNote {
@@ -186,10 +178,7 @@ pub async fn generate_study_note(
 
 fn write_temp_schema_file() -> Result<PathBuf, GeneratorError> {
     let dir = std::env::temp_dir();
-    let path = dir.join(format!(
-        "lectureright-schema-{}.json",
-        uuid::Uuid::new_v4()
-    ));
+    let path = dir.join(format!("lectureright-schema-{}.json", uuid::Uuid::new_v4()));
     let schema = serde_json::to_string_pretty(&study_note_json_schema())
         .map_err(|e| GeneratorError::InvalidOutput(e.to_string()))?;
     std::fs::write(&path, schema).map_err(|e| GeneratorError::SpawnFailed {

@@ -167,7 +167,11 @@ impl Sprung {
         let now = Instant::now();
         let dt = self
             .last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(STEP_STALL))
+            .map(|prev| {
+                now.saturating_duration_since(prev)
+                    .as_secs_f32()
+                    .min(STEP_STALL)
+            })
             .unwrap_or(1.0 / 60.0);
         self.last_tick = Some(now);
 
@@ -326,8 +330,7 @@ impl VeilEntrance {
         if cx.reduce_motion() {
             return 1.0;
         }
-        let t = self.started_at.elapsed().as_secs_f32()
-            / Motion::Entrance.duration().as_secs_f32();
+        let t = self.started_at.elapsed().as_secs_f32() / Motion::Entrance.duration().as_secs_f32();
         if t < 1.0 {
             window.request_animation_frame();
             ease_out_expo(t)

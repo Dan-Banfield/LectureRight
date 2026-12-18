@@ -74,9 +74,8 @@ impl RenderOnce for OptionCard {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let overrides = std::mem::take(self.base.style());
         let theme = cx.theme().clone();
-        let glow = window.use_keyed_state((self.id.clone(), "opt-glow"), cx, |_, _| {
-            Glow::default()
-        });
+        let glow =
+            window.use_keyed_state((self.id.clone(), "opt-glow"), cx, |_, _| Glow::default());
         let hover_t = glow.update(cx, |g, cx| g.sample(window, cx));
         let bg = crossfade(theme.secondary, theme.secondary_hover, hover_t);
         let ring_radius = px(f32::from(theme.radius) + 4.0);
