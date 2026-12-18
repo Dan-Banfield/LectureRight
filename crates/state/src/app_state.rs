@@ -168,6 +168,7 @@ pub struct AppState {
     pub recap_folder_filter: Option<String>,
     pub recap_sort: LectureSort,
     pub library: LibraryIndex,
+    library_error: Option<String>,
     pub collapsed_modules: HashSet<String>,
     pub active_route: Route,
     pub active_note: Option<StudyNote>,
@@ -186,9 +187,10 @@ impl AppState {
     pub fn new(storage: Storage) -> Self {
         let settings = storage.load_settings();
         let session = storage.load_session();
-        let library = storage
-            .ensure_sample_note_if_empty()
-            .unwrap_or_else(|_| storage.load_library());
+        let (library, library_error) = match storage.ensure_sample_note_if_empty() {
+            Ok(index) => (index, None),
+            Err(err) => (LibraryIndex::default(), Some(err.to_string())),
+        };
 
         let auth = match &session {
             Some(s) => AuthStatus::SignedIn {
@@ -199,10 +201,8 @@ impl AppState {
 
         let (active_route, active_note, active_note_transcript) =
             if let Some(first) = library.notes.first() {
-                let loaded = storage.load_note(&first.id).ok();
-                let tr = storage.load_transcript(&first.id);
-                if loaded.is_some() {
-                    (Route::NoteReader(first.id.clone()), loaded, tr)
+                if let Ok((note, tr)) = storage.load_note_with_transcript(&first.id) {
+                    (Route::NoteReader(first.id.clone()), Some(note), tr)
                 } else {
                     (Route::RecapBrowser, None, None)
                 }
@@ -223,6 +223,7 @@ impl AppState {
             recap_folder_filter: None,
             recap_sort: LectureSort::Newest,
             library,
+            library_error,
             collapsed_modules: HashSet::new(),
             active_route,
             active_note,
@@ -238,7 +239,27 @@ impl AppState {
         }
     }
 
+    fn show_storage_warning(&mut self, cx: &mut Context<Self>) {
+        if let Some(warning) = self.library.warning.take() {
+            self.push_toast(
+                "Library saved with a warning",
+                Some(warning),
+                ToastKind::Error,
+                cx,
+            );
+        }
+    }
+
     pub fn bootstrap(&mut self, cx: &mut Context<Self>) {
+        if let Some(err) = self.library_error.take() {
+            self.push_toast(
+                "Library unavailable",
+                Some(format!("{err}. For a missing or damaged index, run lectureright --recover-library. Progress and empty folders cannot be rebuilt.")),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        self.show_storage_warning(cx);
         cx.set_reduce_motion(self.settings.reduce_motion);
         if self.session.is_some() {
             self.refresh_recap(cx);
@@ -321,9 +342,9 @@ impl AppState {
     }
 
     pub fn open_note(&mut self, note_id: &str, cx: &mut Context<Self>) {
-        match self.storage.load_note(note_id) {
-            Ok(note) => {
-                self.active_note_transcript = self.storage.load_transcript(note_id);
+        match self.storage.load_note_with_transcript(note_id) {
+            Ok((note, transcript)) => {
+                self.active_note_transcript = transcript;
                 self.active_note = Some(note);
                 self.active_route = Route::NoteReader(note_id.to_string());
                 self.revealed_answers.clear();
@@ -352,16 +373,18 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn toggle_completed(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.library.toggle_completed(key);
-        if let Err(err) = self.storage.save_library(&self.library) {
-            self.library.toggle_completed(key);
-            self.push_toast(
+    pub fn set_completed(&mut self, key: &str, completed: bool, cx: &mut Context<Self>) {
+        match self.storage.set_completed(key, completed) {
+            Ok(index) => {
+                self.library = index;
+                self.show_storage_warning(cx);
+            }
+            Err(err) => self.push_toast(
                 "Could not save lecture progress",
                 Some(err.to_string()),
                 ToastKind::Error,
                 cx,
-            );
+            ),
         }
         cx.notify();
     }
@@ -809,6 +832,7 @@ impl AppState {
                                 let note_id = note.id.clone();
                                 let module_label = note.module_name.clone();
                                 st.library = updated_library;
+                                st.show_storage_warning(cx);
                                 st.generation = None;
                                 st.active_note = Some(note);
                                 st.active_note_transcript = Some(transcript);
@@ -915,6 +939,7 @@ impl AppState {
                         let note_id = note.id.clone();
                         let module_label = note.module_name.clone();
                         st.library = updated_library;
+                        st.show_storage_warning(cx);
                         st.generation = None;
                         st.active_note = Some(note);
                         st.active_note_transcript = Some(plain_text);
@@ -976,6 +1001,7 @@ impl AppState {
         match self.storage.move_note_to_module(note_id, &display, code) {
             Ok((updated_note, updated_lib)) => {
                 self.library = updated_lib;
+                self.show_storage_warning(cx);
                 if self
                     .active_note
                     .as_ref()
@@ -1008,6 +1034,7 @@ impl AppState {
         match self.storage.rename_module(module_id, new_name) {
             Ok(updated_lib) => {
                 self.library = updated_lib;
+                self.show_storage_warning(cx);
                 if let Some(ref active) = self.active_note {
                     if let Ok(reloaded) = self.storage.load_note(&active.id) {
                         self.active_note = Some(reloaded);
@@ -1042,7 +1069,11 @@ impl AppState {
                     self.active_note_transcript = None;
                     self.active_route = Route::RecapBrowser;
                 }
-                self.push_toast("Deleted study note", None, ToastKind::Info, cx);
+                if self.library.warning.is_some() {
+                    self.show_storage_warning(cx);
+                } else {
+                    self.push_toast("Deleted study note", None, ToastKind::Info, cx);
+                }
             }
             Err(e) => {
                 self.push_toast(

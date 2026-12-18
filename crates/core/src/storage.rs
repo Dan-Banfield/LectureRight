@@ -1,7 +1,10 @@
 //! Local-first XDG storage for LectureRight settings, 0600 Panopto session credentials,
 //! module folders, StudyNote `.lrnote.json` files, cached transcripts, and quick-search index.
 
-use std::collections::BTreeMap;
+mod files;
+mod transaction;
+
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -56,6 +59,7 @@ impl Default for AppSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ModuleFolder {
     pub id: String,
     pub code: Option<String>,
@@ -63,6 +67,7 @@ pub struct ModuleFolder {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct NoteSummary {
     pub id: String,
     pub title: String,
@@ -81,7 +86,12 @@ pub struct NoteSummary {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct LibraryIndex {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(skip)]
+    pub warning: Option<String>,
     pub modules: Vec<ModuleFolder>,
     pub notes: Vec<NoteSummary>,
     #[serde(default)]
@@ -98,12 +108,6 @@ impl NoteSummary {
 }
 
 impl LibraryIndex {
-    pub fn toggle_completed(&mut self, key: &str) {
-        if !self.completed.remove(key) {
-            self.completed.insert(key.to_owned());
-        }
-    }
-
     pub fn find_note_by_session(&self, session_id: &str) -> Option<&NoteSummary> {
         self.notes
             .iter()
@@ -139,9 +143,71 @@ impl Storage {
     }
 
     pub fn at_root(root: PathBuf) -> Result<Self> {
-        fs::create_dir_all(root.join("notes"))?;
-        fs::create_dir_all(root.join("transcripts"))?;
-        Ok(Self { root })
+        let root = std::path::absolute(root)?;
+        fs::create_dir_all(root.parent().context("Missing storage parent")?)?;
+        files::private_dir(&root)?;
+        let store = Self { root };
+        let _lock = store.lock()?;
+        for name in ["notes", "transcripts"] {
+            files::private_dir(&store.root.join(name))?;
+        }
+        // Only migrate known application data. Leave installer binaries and XDG parents alone.
+        for name in ["settings.json", "session.json", "pending.json"] {
+            files::protect(&store.root.join(name))?;
+        }
+        for entry in fs::read_dir(&store.root)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("library.damaged-")
+            {
+                files::protect(&path)?;
+            }
+        }
+        for path in store.note_files()? {
+            files::protect(&path)?;
+        }
+        for entry in fs::read_dir(store.root.join("transcripts"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|s| s == "txt") {
+                files::protect(&path)?;
+            }
+        }
+        Ok(store)
+    }
+
+    fn note_files(&self) -> Result<Vec<PathBuf>> {
+        files::directory(&self.root.join("notes"))?;
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(self.root.join("notes"))? {
+            let entry = entry?;
+            anyhow::ensure!(
+                !entry.file_type()?.is_symlink(),
+                "Unexpected link in notes directory"
+            );
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            files::private_dir(&entry.path())?;
+            for file in fs::read_dir(entry.path())? {
+                let file = file?;
+                if file.file_name().to_string_lossy().ends_with(".lrnote.json") {
+                    paths.push(file.path());
+                }
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    // The directory inode survives every index replacement. Never wait on the UI thread.
+    fn lock(&self) -> Result<fs::File> {
+        let dir = files::directory(&self.root)?;
+        dir.try_lock()
+            .context("Library is busy in another operation. Try again.")?;
+        Ok(dir)
     }
 
     pub fn root(&self) -> &Path {
@@ -174,131 +240,258 @@ impl Storage {
     }
 
     pub fn load_settings(&self) -> AppSettings {
-        fs::read_to_string(self.settings_path())
+        files::read(&self.settings_path())
             .ok()
+            .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-        let json = serde_json::to_string_pretty(settings)?;
-        fs::write(self.settings_path(), json)?;
-        Ok(())
+        files::replace(&self.settings_path(), &serde_json::to_vec_pretty(settings)?)
     }
 
     pub fn load_session(&self) -> Option<PanoptoSession> {
-        fs::read_to_string(self.session_path())
+        files::read(&self.session_path())
             .ok()
+            .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
     }
 
     pub fn save_session(&self, session: &PanoptoSession) -> Result<()> {
-        let path = self.session_path();
-        let json = serde_json::to_string_pretty(session)?;
-        fs::write(&path, json)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&path, perms)?;
-        }
-        Ok(())
+        files::replace(&self.session_path(), &serde_json::to_vec_pretty(session)?)
     }
 
     pub fn clear_session(&self) -> Result<()> {
-        let path = self.session_path();
-        if path.exists() {
-            fs::remove_file(path)?;
+        files::remove(&self.session_path())
+    }
+
+    fn read_index(&self) -> Result<Option<LibraryIndex>> {
+        files::protect(&self.library_path()).context("Library index inaccessible")?;
+        let Some(raw) = files::read(&self.library_path()).context("Library index unreadable")?
+        else {
+            return Ok(None);
+        };
+        let mut index: LibraryIndex =
+            serde_json::from_str(&raw).context("Damaged or unsupported library index")?;
+        let modules: HashSet<_> = index.modules.iter().map(|m| &m.id).collect();
+        let mut ids = HashSet::new();
+        for note in &index.notes {
+            anyhow::ensure!(
+                !note.id.is_empty()
+                    && ids.insert(slugify(&note.id))
+                    && modules.contains(&note.module_id),
+                "Invalid or ambiguous note entry in library index"
+            );
         }
-        Ok(())
+        index.modules.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(index))
     }
 
-    pub fn load_library(&self) -> LibraryIndex {
-        let mut idx: LibraryIndex = fs::read_to_string(self.library_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        idx.modules.sort_by(|a, b| a.name.cmp(&b.name));
-        idx
-    }
-
-    pub fn save_library(&self, index: &LibraryIndex) -> Result<()> {
-        let mut sorted = index.clone();
-        sorted.modules.sort_by(|a, b| a.name.cmp(&b.name));
-        let json = serde_json::to_string_pretty(&sorted)?;
-        fs::write(self.library_path(), json)?;
-        Ok(())
-    }
-
-    /// Seed the rich built-in sample note on first clean launch so the user can preview the reader.
-    pub fn ensure_sample_note_if_empty(&self) -> Result<LibraryIndex> {
-        let index = self.load_library();
-        if !index.notes.is_empty() {
-            return Ok(index);
-        }
-        let sample = sample_study_note();
-        self.save_note(&sample, Some("Built-in sample lecture note showcasing LectureRight's custom GPUI renderer."))
-    }
-
-    pub fn save_note(
-        &self,
-        note: &StudyNote,
-        transcript: Option<&str>,
-    ) -> Result<LibraryIndex> {
-        let mut index = self.load_library();
-        let module_id = ensure_module(&mut index, note.module_code.as_deref(), &note.module_name);
-
-        // Remove old file if moving/updating existing note.
-        if let Some(existing) = index.notes.iter().find(|n| n.id == note.id) {
-            if existing.module_id != module_id {
-                let old_path = self.note_path(&existing.module_id, &existing.id);
-                let _ = fs::remove_file(old_path);
+    fn current(&self) -> Result<Option<LibraryIndex>> {
+        let mut index = self.read_index()?;
+        self.finish_pending(index.as_mut())?;
+        if index.is_none() {
+            let notes = self.root.join("notes");
+            let transcripts = self.root.join("transcripts");
+            files::directory(&notes)?;
+            files::directory(&transcripts)?;
+            anyhow::ensure!(
+                files::contains_only_staging(&transcripts)?,
+                "Missing index with existing library data"
+            );
+            for entry in fs::read_dir(notes)? {
+                let entry = entry?;
+                anyhow::ensure!(
+                    entry.file_type()?.is_dir() && files::contains_only_staging(&entry.path())?,
+                    "Missing index with existing library data"
+                );
             }
         }
-
-        let note_file = self.note_path(&module_id, &note.id);
-        if let Some(parent) = note_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&note_file, serde_json::to_string_pretty(note)?)?;
-
-        if let Some(tr) = transcript {
-            fs::write(self.transcript_path(&note.id), tr)?;
-        }
-
-        let summary = build_note_summary(note, &module_id);
-        index.notes.retain(|n| n.id != note.id);
-        index.notes.push(summary);
-        self.save_library(&index)?;
         Ok(index)
     }
 
+    // A pending committed cleanup may be retried on reads. Keep the journal
+    // until it succeeds, so a subsequent mutation cannot overwrite it.
+    fn writable(&self) -> Result<Option<LibraryIndex>> {
+        let index = self.current()?;
+        if let Some(warning) = index.as_ref().and_then(|i| i.warning.as_ref()) {
+            anyhow::bail!("Writes paused. {warning}");
+        }
+        Ok(index)
+    }
+
+    pub fn load_library(&self) -> Result<LibraryIndex> {
+        let _lock = self.lock()?;
+        self.current()?.context("Library has not been initialised")
+    }
+
+    pub fn set_completed(&self, key: &str, completed: bool) -> Result<LibraryIndex> {
+        let _lock = self.lock()?;
+        let mut index = self.writable()?.context("Missing library index")?;
+        let changed = if completed {
+            index.completed.insert(key.to_owned())
+        } else {
+            index.completed.remove(key)
+        };
+        if changed {
+            self.write_index(&mut index)?;
+        }
+        Ok(index)
+    }
+
+    // The rename is the commit point. Callers must sync the directory before cleanup.
+    fn persist_index(&self, index: &mut LibraryIndex) -> Result<()> {
+        index.modules.sort_by(|a, b| a.name.cmp(&b.name));
+        let path = self.library_path();
+        let staged = files::stage(&path, &serde_json::to_vec_pretty(index)?)?;
+        transaction::checkpoint("index staged")?;
+        staged
+            .persist(path)
+            .context("Could not publish library index")?;
+        Ok(())
+    }
+
+    fn sync_index(&self) -> Result<()> {
+        transaction::checkpoint("index directory sync")?;
+        files::directory(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    fn write_index(&self, index: &mut LibraryIndex) -> Result<()> {
+        self.persist_index(index)?;
+        if let Err(err) = self.sync_index() {
+            index.warning = Some(format!(
+                "The library was updated, but the change may be lost after a crash. {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// A valid empty index records an intentional empty library. Only seed a fresh store.
+    pub fn ensure_sample_note_if_empty(&self) -> Result<LibraryIndex> {
+        let _lock = self.lock()?;
+        if let Some(index) = self.current()? {
+            return Ok(index);
+        }
+        self.publish(
+            None,
+            &sample_study_note(),
+            Some("Built-in sample lecture note showcasing LectureRight's custom GPUI renderer."),
+        )
+    }
+
+    pub fn save_note(&self, note: &StudyNote, transcript: Option<&str>) -> Result<LibraryIndex> {
+        let _lock = self.lock()?;
+        self.publish(self.writable()?, note, transcript)
+    }
+
+    fn read_note(&self, summary: &NoteSummary) -> Result<StudyNote> {
+        files::directory(&self.root.join("notes"))?;
+        let path = self.note_path(&summary.module_id, &summary.id);
+        let raw = files::read(&path)?.context("Missing indexed note")?;
+        Self::parse_note(&raw, &summary.id)
+    }
+
+    fn parse_note(raw: &str, expected_id: &str) -> Result<StudyNote> {
+        let note: StudyNote = serde_json::from_str(raw)?;
+        anyhow::ensure!(note.id == expected_id, "Unexpected note ID");
+        Ok(note)
+    }
+
     pub fn load_note(&self, note_id: &str) -> Result<StudyNote> {
-        let index = self.load_library();
+        let _lock = self.lock()?;
+        let index = self.current()?.context("Missing library index")?;
+        self.read_note(
+            index
+                .notes
+                .iter()
+                .find(|n| n.id == note_id)
+                .context("Note not found")?,
+        )
+    }
+
+    pub fn load_note_with_transcript(&self, note_id: &str) -> Result<(StudyNote, Option<String>)> {
+        let _lock = self.lock()?;
+        let index = self.current()?.context("Missing library index")?;
         let summary = index
             .notes
             .iter()
             .find(|n| n.id == note_id)
-            .with_context(|| format!("Note {note_id} not found in library"))?;
-        let path = self.note_path(&summary.module_id, note_id);
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("Failed reading note file {}", path.display()))?;
-        Ok(serde_json::from_str(&raw)?)
+            .context("Note not found")?;
+        let note = self.read_note(summary)?;
+        let transcript = files::read(&self.transcript_path(note_id)).ok().flatten();
+        Ok((note, transcript))
     }
 
     pub fn load_transcript(&self, note_id: &str) -> Option<String> {
-        fs::read_to_string(self.transcript_path(note_id)).ok()
+        let _lock = self.lock().ok()?;
+        let index = self.current().ok()??;
+        index.notes.iter().find(|n| n.id == note_id)?;
+        files::read(&self.transcript_path(note_id)).ok()?
+    }
+
+    /// Explicit, offline recovery only. Never guess between conflicting copies.
+    pub fn recover_library(&self) -> Result<LibraryIndex> {
+        let _lock = self.lock()?;
+        anyhow::ensure!(
+            !files::present(&self.root.join("pending.json"))?,
+            "Pending save needs manual inspection"
+        );
+        anyhow::ensure!(
+            !matches!(self.read_index(), Ok(Some(_))),
+            "Library index is already valid"
+        );
+        let mut index = LibraryIndex::default();
+        let mut ids = HashSet::new();
+        for path in self.note_files()? {
+            let note: StudyNote =
+                serde_json::from_str(&files::read(&path)?.context("Missing note")?)?;
+            let module = path
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .context("Invalid module path")?;
+            anyhow::ensure!(
+                path == self.note_path(module, &note.id)
+                    && !note.id.is_empty()
+                    && ids.insert(slugify(&note.id)),
+                "Ambiguous note files"
+            );
+            if !index.modules.iter().any(|m| m.id == module) {
+                index.modules.push(ModuleFolder {
+                    id: module.into(),
+                    name: note.module_name.clone(),
+                    code: note.module_code.clone(),
+                });
+            }
+            index.notes.push(build_note_summary(&note, module));
+        }
+        anyhow::ensure!(!index.notes.is_empty(), "No notes found to recover");
+        if files::present(&self.library_path())? {
+            let bytes = files::read_bytes(&self.library_path())?.context("Index disappeared")?;
+            files::replace(
+                &self
+                    .root
+                    .join(format!("library.damaged-{}", uuid::Uuid::new_v4())),
+                &bytes,
+            )?;
+        }
+        self.write_index(&mut index)?;
+        Ok(index)
     }
 
     pub fn delete_note(&self, note_id: &str) -> Result<LibraryIndex> {
-        let mut index = self.load_library();
+        let _lock = self.lock()?;
+        let mut index = self.writable()?.context("Missing library index")?;
         if let Some(pos) = index.notes.iter().position(|n| n.id == note_id) {
             let removed = index.notes.remove(pos);
             if removed.panopto_session_id.is_none() {
                 index.completed.remove(&removed.completion_key());
             }
-            let _ = fs::remove_file(self.note_path(&removed.module_id, note_id));
-            let _ = fs::remove_file(self.transcript_path(note_id));
+            files::directory(&self.root.join("notes"))?;
             // Keep module folders only if they still have notes.
             let used: BTreeMap<String, usize> =
                 index.notes.iter().fold(BTreeMap::new(), |mut acc, n| {
@@ -306,7 +499,14 @@ impl Storage {
                     acc
                 });
             index.modules.retain(|m| used.contains_key(&m.id));
-            self.save_library(&index)?;
+            self.write_index(&mut index)?;
+            // A crash could still bring back the old index. Keep its files intact.
+            if let Some(warning) = &mut index.warning {
+                warning.push_str(" The note and any transcript were retained on disk.");
+                return Ok(index);
+            }
+            let _ = files::remove(&self.note_path(&removed.module_id, note_id));
+            let _ = files::remove(&self.transcript_path(note_id));
         }
         Ok(index)
     }
@@ -317,40 +517,29 @@ impl Storage {
         target_module_name: &str,
         target_module_code: Option<String>,
     ) -> Result<(StudyNote, LibraryIndex)> {
-        let mut note = self.load_note(note_id)?;
+        let _lock = self.lock()?;
+        let index = self.writable()?.context("Missing library index")?;
+        let mut note = self.read_note(
+            index
+                .notes
+                .iter()
+                .find(|n| n.id == note_id)
+                .context("Note not found")?,
+        )?;
         note.module_name = target_module_name.trim().to_string();
         note.module_code = target_module_code;
-        let index = self.save_note(&note, None)?;
+        let index = self.publish(Some(index), &note, None)?;
         Ok((note, index))
     }
 
     pub fn rename_module(&self, module_id: &str, new_name: &str) -> Result<LibraryIndex> {
         let new_name = new_name.trim();
         if new_name.is_empty() {
-            return Ok(self.load_library());
+            return self.load_library();
         }
-        let mut index = self.load_library();
-        if let Some(m) = index.modules.iter_mut().find(|m| m.id == module_id) {
-            m.name = new_name.to_string();
-        }
-        let matching_ids: Vec<String> = index
-            .notes
-            .iter()
-            .filter(|n| n.module_id == module_id)
-            .map(|n| n.id.clone())
-            .collect();
-        for note_id in matching_ids {
-            if let Ok(mut note) = self.load_note(&note_id) {
-                note.module_name = new_name.to_string();
-                let path = self.note_path(module_id, &note_id);
-                let _ = fs::write(path, serde_json::to_string_pretty(&note)?);
-            }
-        }
-        for summary in index.notes.iter_mut().filter(|n| n.module_id == module_id) {
-            summary.module_name = new_name.to_string();
-        }
-        self.save_library(&index)?;
-        Ok(index)
+        let _lock = self.lock()?;
+        let index = self.writable()?.context("Missing library index")?;
+        self.publish_rename(index, module_id, new_name)
     }
 }
 
@@ -437,15 +626,14 @@ mod tests {
     fn completion_survives_library_updates_and_can_be_cleared() {
         let dir = std::env::temp_dir().join(format!("lr-test-{}", uuid::Uuid::new_v4()));
         let store = Storage::at_root(dir.clone()).unwrap();
-        let mut index: LibraryIndex = serde_json::from_str(r#"{"modules":[],"notes":[]}"#).unwrap();
+        let index: LibraryIndex = serde_json::from_str(r#"{"modules":[],"notes":[]}"#).unwrap();
         assert!(index.completed.is_empty());
-        index.toggle_completed("session:123");
-        store.save_library(&index).unwrap();
-        let mut index = store.ensure_sample_note_if_empty().unwrap();
+        store.ensure_sample_note_if_empty().unwrap();
+        store.set_completed("session:123", true).unwrap();
+        let index = store.ensure_sample_note_if_empty().unwrap();
         assert!(index.completed.contains("session:123"));
-        index.toggle_completed("session:123");
-        store.save_library(&index).unwrap();
-        assert!(store.load_library().completed.is_empty());
+        store.set_completed("session:123", false).unwrap();
+        assert!(store.load_library().unwrap().completed.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -484,7 +672,11 @@ mod tests {
             .move_note_to_module(&note_id, "CSC2031 — Security", Some("CSC2031".into()))
             .unwrap();
         assert_eq!(moved.module_code.as_deref(), Some("CSC2031"));
-        assert!(idx2.modules.iter().any(|m| m.code.as_deref() == Some("CSC2031")));
+        assert!(
+            idx2.modules
+                .iter()
+                .any(|m| m.code.as_deref() == Some("CSC2031"))
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

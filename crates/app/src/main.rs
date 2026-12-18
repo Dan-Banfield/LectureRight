@@ -31,7 +31,28 @@ fn main() {
         )
         .init();
 
-    let storage = Storage::default_xdg().expect("failed to initialize LectureRight XDG storage");
+    let storage = Storage::default_xdg().unwrap_or_else(|err| {
+        eprintln!("Could not open LectureRight storage. {err:#}");
+        std::process::exit(1);
+    });
+    if std::env::args_os().nth(1).as_deref() == Some("--recover-library".as_ref()) {
+        eprintln!(
+            "Rebuilding from notes cannot restore progress, empty folders or original ordering."
+        );
+        match storage.recover_library() {
+            Ok(index) => {
+                println!("Recovered {} notes.", index.notes.len());
+                if let Some(warning) = index.warning {
+                    eprintln!("Warning: {warning}");
+                }
+            }
+            Err(err) => {
+                eprintln!("Recovery stopped. {err:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let initial_settings = storage.load_settings();
     let initial_theme = theme_from_settings(&initial_settings);
 

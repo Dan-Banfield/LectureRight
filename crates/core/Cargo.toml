@@ -19,3 +19,4 @@ whisper-rs = { version = "0.16", features = ["vulkan"] }
 sha2 = "0.10"
 tempfile = "3"
 hound = "3.5"
+libc = "0.2"

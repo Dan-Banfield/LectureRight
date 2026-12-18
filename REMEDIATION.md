@@ -1,6 +1,6 @@
 # LectureRight — Verified remediation plan
 
-**Reviewed revision:** `8180b64` · **Source audit:** [AUDIT.md](AUDIT.md) · **Status:** Batch 0 complete at `714da99` · Batch 1 next
+**Reviewed revision:** `8180b64` · **Source audit:** [AUDIT.md](AUDIT.md) · **Status:** Batches 0 and 1 complete · Batch 2 next
 
 ## Decision
 
@@ -94,7 +94,7 @@ Start with **0 → 1**. Batch 4 can start after 0 in parallel with storage work.
 
 ## Batch 0 — Establish the regression baseline
 
-**Review checkpoint.** The locked offline workspace suite passed all 38 default tests with eight ignored. Running the four storage regressions separately reproduced all four expected failures. The six screenshots match the documented dimensions. Batch 1 should enable each regression in the default suite as its fix lands.
+**Review checkpoint.** The locked offline workspace suite passed all 38 default tests with eight ignored. Running the four storage regressions separately reproduced all four expected failures. The six screenshots match the documented dimensions. Batch 1 enabled all four regressions in the default suite.
 
 Use disposable library fixtures, small failure-injection helpers, deterministic fake processes and sanitised responses. Capture the current reader, ReCap browser, settings and themes as visual references. Keep formatting-only changes separate from functional work.
 
@@ -102,7 +102,7 @@ Use disposable library fixtures, small failure-injection helpers, deterministic 
 
 - [x] All 38 existing default tests pass; the four live or external tests remain opt-in.
 - [x] Before fixes: disposable regressions reproduce LR-001, LR-002 and LR-003 without real credentials or user storage.
-- [ ] After fixes (Batch 1): remove each regression’s `#[ignore]` and verify it passes in the default suite.
+- [x] After fixes (Batch 1): remove each regression’s `#[ignore]` and verify it passes in the default suite.
 - [x] Locked offline commands and visual checkpoints recorded below.
 
 **Batch 0 results at `8180b64`.** No production code changed. [Storage regressions](crates/core/tests/storage_regressions.rs) use independent temporary roots and assert the desired safe outcomes. A file blocking directory creation reproduces loss of the original after a failed move (LR-001). Startup overwrites malformed bytes and reseeds after intentional deletion (LR-002, separate cases). Saving stale progress drops a newer note (LR-003). These tests do not exercise external processes or services; fake processes and sanitised responses belong with the workflows that use them.
@@ -130,15 +130,53 @@ Create app-owned private directories as `0700` and sensitive files, temporary re
 
 **Tests and acceptance**
 
-- [ ] Inject directory creation, destination write and index commit failures. After restart the original note is readable and the committed index is valid.
-- [ ] Interrupt each publication and cleanup boundary. Recovery yields the prior or new committed state, never a missing only copy or mismatched note/transcript pair.
-- [ ] Invalid, unreadable and unsupported indexes remain byte-for-byte unchanged across startup and attempted mutations. A missing index with existing notes offers recovery; a valid empty library stays empty.
-- [ ] Two stale snapshots cannot discard unrelated notes or progress. A second writer either coordinates or is explicitly denied writes.
-- [ ] Under permissive umasks, inspect modes at creation, before publication, and after replacement. No sensitive file is exposed before a later `chmod`.
+- [x] Inject directory creation, destination write and index commit failures. After restart the original note is readable and the committed index is valid.
+- [x] Interrupt each publication and cleanup boundary. Recovery yields the prior or new committed state, never a missing only copy or mismatched note/transcript pair.
+- [x] Invalid, unreadable and unsupported indexes remain byte-for-byte unchanged across startup and attempted mutations. A missing index with existing notes offers recovery; a valid empty library stays empty.
+- [x] Two stale snapshots cannot discard unrelated notes or progress. A second writer either coordinates or is explicitly denied writes.
+- [x] Under permissive umasks, inspect modes at creation, before publication, and after replacement. No sensitive file is exposed before a later `chmod`.
 
 **Stop condition:** no verified failure silently destroys the only usable note or replaces a damaged library with sample data.
 
+### Batch 1 results against `671cf54`
+
+**LR-001 and LR-003.** A nonblocking exclusive lock on the stable data directory covers library reads, recovery and mutations. The completion button requests the displayed action on a single key in the latest index. Two stale windows marking the same lecture read leave it read. Saves and moves write a private undo journal, publish the note and optional transcript, then atomically publish an index with a new revision. The next locked access restores the prior files if the index did not commit, or retries cleanup if it did. A committed cleanup failure leaves the new note readable, warns the user and pauses writes while cleanup remains pending. The reader loads a note and its transcript under one lock.
+
+**LR-002.** Only a fresh store seeds the sample. Normal writes stop on missing indexes with existing data, invalid JSON, incompatible fields or read errors. Run `lectureright --recover-library` explicitly to rebuild from readable note files. It archives damaged bytes as `library.damaged-<uuid>` before replacement and refuses a valid index, pending journal, missing note collection or conflicting note copies. Progress, empty folders and original ordering cannot be reconstructed. A disposable CLI check recovered one note, preserved the damaged index at `0600` and refused a second rebuild.
+
+**LR-004.** Private creation and migration cover the app data root, note and transcript directories, settings, session, index, journal and recovery copies. Same-directory replacements sync the file before rename and sync its parent afterwards. Tests cover permissive umask, staged files, legacy modes, an installer-created root, unchanged XDG parent and binary directory, and symlink refusal. The core crate now directly references the already locked libc version for no-follow file opens.
+
+| Locked offline verification | Before | After |
+|---|---|---|
+| Workspace tests | 38 passed, 8 ignored. All four targeted storage regressions failed when enabled. | 64 passed, 4 external tests ignored, 0 failed |
+| Workspace build and all-target check | Passed | Passed |
+| Workspace all-target Clippy | Existing warnings | Passed with existing warnings |
+| Workspace formatting | Differences in 13 files | Differences in 12 untouched files. All changed Rust files pass rustfmt. |
+| Core tests under umask `000` | — | 49 passed, 4 external tests ignored |
+
+**Recovery review.** Rollback stops before changing any files if the journal is incomplete or an in-place backup is missing, fails to parse as a study note or has the wrong note ID. First-launch checks ignore regular files matching the exact temporary filename format inside module and transcript directories. They leave those files in place. Regression tests cover both interrupted staging locations, similar filenames and symlinks.
+
+[Transaction tests](crates/core/src/storage/transaction.rs) inject failures at destination write, journal, note and transcript publication, staged index commit, index publication, source cleanup, journal removal and rollback. [Storage regressions](crates/core/tests/storage_regressions.rs) also exercise blocked directories, same-path moves, failed cleanup, stale progress, lock contention, invalid indexes and explicit recovery. These are simulated interruptions with disposable storage. Physical power loss, live services and graphical interaction were not tested.
+
+**Index publication review.** Progress, rename, recovery and deletion return the visible index with a warning if syncing its directory fails after publication. Deletion retains the note and transcript in that case because a crash could restore the previous index. Tests simulate the sync failure and compare each returned index with the one on disk.
+
+**Local timing check.** Debug build, 50 sample copies in a disposable temporary directory, 41 warm iterations per operation. Median / p95 in milliseconds. Startup includes opening storage and loading the index. Progress includes reading the latest index in both runs. Moves alternate between two modules.
+
+| Operation | Before | After |
+|---|---|---|
+| Storage startup | 0.692 / 0.709 | 1.107 / 1.127 |
+| Progress | 2.136 / 2.185 | 2.194 / 2.226 |
+| Move | 3.724 / 3.782 | 3.565 / 3.721 |
+
+Startup now checks existing permissions. These measurements do not establish release performance or cold-disk latency.
+
+**Review fixes.** Before rolling back a move, recovery reads the original note and verifies its ID. If that check fails, it leaves the destination, transcript and journal untouched for manual recovery. Module renames validate and stage every affected note, then journal the original bytes before replacing any note. A failed publication triggers immediate rollback. If interrupted, the next locked access resumes recovery using the index revision.
+
+**Scope boundary.** Delete now publishes the index before file removal so failed publication cannot discard the source. Batch 2 still owns deletion confirmation, recoverable cleanup and error reporting, UI responsiveness and module identity. No later batch is marked complete.
+
 ## Batch 2 — Correct library mutations and module identity
+
+**Status:** Next batch. Start from the verified Batch 1 storage safeguards and rerun the relevant baseline checks before implementation. The transactional rename regression already passes from Batch 1 review fixes. The remaining acceptance criteria below are open.
 
 Confirm permanent deletion and stage it recoverably through index commit. Distinguish a missing optional transcript from an I/O failure. Avoid indefinite retention of deleted data or recovery that resurrects intentional deletions.
 
@@ -147,7 +185,7 @@ Resolve rename paths from the loaded summaries, validate files and stage changes
 **Tests and acceptance**
 
 - [ ] Cancel deletion, deny file removal, omit an optional transcript and fail index commit. Cancellation changes nothing; failures are accurately reported and committed data remains recoverable.
-- [ ] Rename modules of 1, 50 and 200 notes. Inject first, middle and last write failures. After recovery, index and document metadata agree.
+- [x] Rename modules of 1, 50 and 200 notes. Inject failures after the first, middle and last replacements. After recovery, index and document metadata agree.
 - [ ] Instrument index reads: their count per rename is bounded independently of note count. During bulk I/O, the UI continues to process input; an old completion cannot replace newer state.
 - [ ] Exercise `A+B`, `A B`, Unicode-only names, duplicate names and coded modules renamed without their code. Existing unique IDs remain stable, new distinct IDs do not collide, and selecting an existing module preserves its code.
 

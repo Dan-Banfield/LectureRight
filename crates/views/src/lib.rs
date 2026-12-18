@@ -21,7 +21,7 @@ fn completion_button(
         .outline()
         .selected(completed)
         .on_click(move |_, _, cx| {
-            state.update(cx, |st, cx| st.toggle_completed(&key, cx));
+            state.update(cx, |st, cx| st.set_completed(&key, !completed, cx));
         });
     if completed {
         button
